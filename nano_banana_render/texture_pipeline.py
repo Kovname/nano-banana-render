@@ -290,6 +290,7 @@ def _store_render_settings(scene) -> dict:
         'resolution_y': render.resolution_y,
         'resolution_percentage': render.resolution_percentage,
         'filepath': render.filepath,
+        'media_type': getattr(render.image_settings, 'media_type', None),
         'file_format': render.image_settings.file_format,
         'color_mode': render.image_settings.color_mode,
         'color_depth': render.image_settings.color_depth,
@@ -335,9 +336,20 @@ def _restore_render_settings(scene, snap: dict):
     render.resolution_y = snap['resolution_y']
     render.resolution_percentage = snap['resolution_percentage']
     render.filepath = snap['filepath']
-    render.image_settings.file_format = snap['file_format']
-    render.image_settings.color_mode = snap['color_mode']
-    render.image_settings.color_depth = snap.get('color_depth', '8')
+    if snap.get('media_type') is not None and hasattr(render.image_settings, 'media_type'):
+        try:
+            render.image_settings.media_type = snap['media_type']
+        except TypeError:
+            pass
+    for attr, val in (
+        ('file_format', snap['file_format']),
+        ('color_mode', snap['color_mode']),
+        ('color_depth', snap.get('color_depth', '8')),
+    ):
+        try:
+            setattr(render.image_settings, attr, val)
+        except TypeError:
+            pass
     scene.camera = snap['active_camera']
     scene.use_nodes = snap.get('use_nodes', False)
 
@@ -374,6 +386,8 @@ def setup_flat_render(scene, resolution: int = 1024):
     render.resolution_y = resolution
     render.resolution_percentage = 100
     render.film_transparent = True
+    if hasattr(render.image_settings, 'media_type'):
+        render.image_settings.media_type = 'IMAGE'
     render.image_settings.file_format = 'PNG'
     render.image_settings.color_mode = 'RGBA'
 
@@ -418,6 +432,8 @@ def setup_mist_render(scene, resolution: int = 1024):
     render.resolution_x = mist_res
     render.resolution_y = mist_res
     render.resolution_percentage = 100
+    if hasattr(render.image_settings, 'media_type'):
+        render.image_settings.media_type = 'IMAGE'
     render.image_settings.file_format = 'PNG'
     render.image_settings.color_mode = 'RGB'
     render.image_settings.color_depth = '8'
@@ -516,6 +532,10 @@ def render_single_view_mist(scene, camera_obj, output_path: str):
     # ── Save original state (same fields as depth_utils) ──
     old_cam = scene.camera
     old_filepath = scene.render.filepath
+    old_media_type = getattr(scene.render.image_settings, 'media_type', None)
+    old_file_format = scene.render.image_settings.file_format
+    old_color_mode = scene.render.image_settings.color_mode
+    old_color_depth = scene.render.image_settings.color_depth
     old_shading_type = space_data.shading.type
     old_render_pass = getattr(space_data.shading, 'render_pass', None)
     old_use_scene_world = getattr(space_data.shading, 'use_scene_world', None)
@@ -549,6 +569,8 @@ def render_single_view_mist(scene, camera_obj, output_path: str):
 
         # ── Render output settings (same as depth_utils) ──
         scene.render.filepath = output_path
+        if hasattr(scene.render.image_settings, 'media_type'):
+            scene.render.image_settings.media_type = 'IMAGE'
         scene.render.image_settings.file_format = 'PNG'
         scene.render.image_settings.color_mode = 'RGB'
         scene.render.image_settings.color_depth = '8'
@@ -586,6 +608,20 @@ def render_single_view_mist(scene, camera_obj, output_path: str):
             space_data.region_3d.view_perspective = old_persp
         scene.camera = old_cam
         scene.render.filepath = old_filepath
+        if old_media_type is not None and hasattr(scene.render.image_settings, 'media_type'):
+            try:
+                scene.render.image_settings.media_type = old_media_type
+            except TypeError:
+                pass
+        for attr, val in (
+            ('file_format', old_file_format),
+            ('color_mode', old_color_mode),
+            ('color_depth', old_color_depth),
+        ):
+            try:
+                setattr(scene.render.image_settings, attr, val)
+            except TypeError:
+                pass
 
     return output_path
 

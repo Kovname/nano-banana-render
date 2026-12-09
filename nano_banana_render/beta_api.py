@@ -165,20 +165,24 @@ def generate(
     height: int = 1024,
     user_prompt: Optional[str] = None,
     is_smart_points: bool = False,
+    background: Optional[str] = None,
+    image_task: Optional[str] = None,
 ) -> Tuple[bytes, int, int]:
     """
     Generate an AI image via the beta server.
 
     Args:
         prompt: Full system prompt sent to the AI
-        model: Model name (e.g. 'gemini-3-pro-image')
+        model: Model name (e.g. 'gemini-nano-banana-3')
         input_image_path: Path to the input render / depth map
         reference_image_path: Optional style reference image path
         mask_image_path: Optional inpaint mask path
-        gen_type: 'render_depth', 'render_eevee', or 'inpaint'
+        gen_type: 'render_depth', 'render_eevee', 'inpaint', or 'upscale'
         width: Generation width limit
         height: Generation height limit
         user_prompt: The user's original prompt text (before system template)
+        background: Optional Nano Banana 3 background mode ('auto', 'opaque', 'transparent')
+        image_task: Optional Nano Banana 3 image task ('UPSCALE')
 
     Returns:
         (...)
@@ -225,9 +229,13 @@ def generate(
         "blender_version": blender_version,
         "is_smart_points": is_smart_points,
     }
+    if background:
+        data["background"] = background
+    if image_task:
+        data["image_task"] = image_task
 
-    print(f"[BETA API] Sending generation request ({gen_type}, model={model})")
-    resp = _post("/generate", data, timeout=120)
+    print(f"[BETA API] Sending generation request ({gen_type}, model={model}, bg={background or 'default'}, task={image_task or 'default'})")
+    resp = _post("/generate", data, timeout=240)
 
     # Decode the returned image
     image_bytes = base64.b64decode(resp["image"])

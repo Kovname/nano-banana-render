@@ -21,6 +21,7 @@ from bpy_extras.io_utils import ImportHelper
 
 from . import auth_utils, beta_api, gemini_api
 from .model_config import (
+    DEFAULT_VIDEO_MODEL,
     OMNI_DURATION_ITEMS,
     VIDEO_EDIT_DURATION_ITEMS,
     VIDEO_DIRECTOR_TASK_ITEMS,
@@ -28,6 +29,7 @@ from .model_config import (
     VIDEO_ASPECT_ITEMS,
     VIDEO_RESOLUTION_ITEMS,
     get_video_cost,
+    is_omni_history_model,
     is_omni_model,
 )
 
@@ -136,55 +138,29 @@ def _edit_duration_validation_error(props, allow_probe: bool = True) -> str:
 
 
 def _video_task_items(props, _context):
-    if is_omni_model(getattr(props, "model", "")):
-        allowed = {'auto', 'text_to_video', 'image_to_video', 'reference_to_video', 'edit'}
-    elif getattr(props, "model", "") == 'veo-3.1-lite-generate-preview':
-        allowed = {'text_to_video', 'image_to_video'}
-    else:
-        allowed = {'text_to_video', 'image_to_video', 'first_last', 'reference_to_video'}
+    allowed = {'auto', 'text_to_video', 'image_to_video', 'reference_to_video', 'edit'}
     return [item for item in VIDEO_DIRECTOR_TASK_ITEMS if item[0] in allowed]
 
 
 def _video_resolution_items(props, _context):
-    model = getattr(props, "model", "")
-    if is_omni_model(model):
-        allowed = {'720p'}
-    elif model == 'veo-3.1-lite-generate-preview':
-        allowed = {'720p', '1080p'}
-    else:
-        allowed = {'720p', '1080p', '4k'}
-    return [item for item in VIDEO_RESOLUTION_ITEMS if item[0] in allowed]
+    return [item for item in VIDEO_RESOLUTION_ITEMS if item[0] == '720p']
 
 
 def _video_duration_items(props, _context):
-    items = OMNI_DURATION_ITEMS if is_omni_model(getattr(props, "model", "")) else OMNI_DURATION_ITEMS[:3]
-    return [(identifier, label, description, int(identifier)) for identifier, label, description in items]
+    return [(identifier, label, description, int(identifier)) for identifier, label, description in OMNI_DURATION_ITEMS]
 
 
 def _on_model_changed(props, _context) -> None:
     task_value = int(props.get("task", 1))
     resolution_value = int(props.get("resolution", 0))
-    duration_value = int(props.get("duration", 4))
-    if is_omni_model(props.model):
-        if resolution_value != 0:
-            props.resolution = '720p'
-        if task_value == 3:
-            props.task = 'image_to_video'
-    else:
-        if task_value in {0, 5}:
-            props.task = 'text_to_video'
-        if props.model == 'veo-3.1-lite-generate-preview' and resolution_value == 2:
-            props.resolution = '1080p'
-        if duration_value == 10:
-            props.duration = '8'
+    if resolution_value != 0:
+        props.resolution = '720p'
+    if task_value == 3:
+        props.task = 'image_to_video'
 
 
 def _on_task_changed(props, _context) -> None:
     task_value = int(props.get("task", 1))
-    if task_value == 3:
-        props.duration = '8'
-    if task_value == 4 and not is_omni_model(props.model):
-        props.duration = '8'
     if task_value != 5:
         props.match_source_duration = False
 
@@ -227,7 +203,7 @@ class VideoDirectorProperties(PropertyGroup):
         name="Model",
         description="Video generation model",
         items=VIDEO_MODEL_ITEMS,
-        default='veo-3.1-fast-generate-preview',
+        default=DEFAULT_VIDEO_MODEL,
         update=_on_model_changed,
     )
     resolution: EnumProperty(
@@ -842,11 +818,7 @@ def _save_direct_video(video_bytes: bytes) -> str:
 
 
 def _effective_duration(props) -> int:
-    if is_omni_model(props.model):
-        return int(props.duration)
-    if props.resolution in {'1080p', '4k'} or props.task in {'first_last', 'reference_to_video'}:
-        return 8
-    return min(8, int(props.duration))
+    return int(props.duration)
 
 
 def _build_omni_media_prompt(prompt: str, task: str, reference_count: int = 0) -> str:
@@ -906,38 +878,22 @@ def _build_video_edit_prompt(prompt: str, has_style_reference: bool = False) -> 
 
 
 def _model_validation_error(props) -> str:
-    if is_omni_model(props.model):
-        if props.resolution != '720p':
-            return "Gemini Omni Flash supports 720p only"
-        if props.task == 'first_last':
-            return "Use Image to Video or Reference Images with Omni"
-        if props.task == 'edit' and not os.path.isfile(bpy.path.abspath(props.source_video_path)):
-            return "Select a source video for Omni Edit Video"
-        if props.task == 'edit' and props.use_style_reference and not props.style_reference_image:
-            return "Select a style reference image or disable Style Reference"
-        if props.task == 'image_to_video' and not props.input_image:
-            return "Select a first frame"
-        if props.task == 'reference_to_video' and not any(
-            (props.reference_image, props.reference_image_2, props.reference_image_3)
-        ):
-            return "Select at least one reference image"
-        return ""
-
-    if props.task in {'auto', 'edit'}:
-        return "This mode is available with Gemini Omni Flash"
-    if props.model == 'veo-3.1-lite-generate-preview':
-        if props.resolution == '4k':
-            return "Veo Lite does not support 4K"
-        if props.task in {'first_last', 'reference_to_video'}:
-            return "First/last frames and reference images require Veo Fast or Standard"
+    if not is_omni_model(props.model):
+        return "Select a supported Gemini Omni video model"
+    if props.resolution != '720p':
+        return "Gemini Omni supports 720p only"
+    if props.task == 'first_last':
+        return "Use Image to Video or Reference Images with Omni"
+    if props.task == 'edit' and not os.path.isfile(bpy.path.abspath(props.source_video_path)):
+        return "Select a source video for Omni Edit Video"
+    if props.task == 'edit' and props.use_style_reference and not props.style_reference_image:
+        return "Select a style reference image or disable Style Reference"
+    if props.task == 'image_to_video' and not props.input_image:
+        return "Select a first frame"
     if props.task == 'reference_to_video' and not any(
         (props.reference_image, props.reference_image_2, props.reference_image_3)
     ):
         return "Select at least one reference image"
-    if props.task in {'image_to_video', 'first_last'} and not props.input_image:
-        return "Select a first frame"
-    if props.task == 'first_last' and not props.last_frame_image:
-        return "Select a last frame"
     return ""
 
 
@@ -1043,6 +999,7 @@ class NanodeOTSubmitDirectorJob(Operator):
                     reference_image_paths=reference_paths,
                     video_path=video_path,
                     match_source_duration=match_source_duration,
+                    model=props.model,
                 )
                 output_path = _save_direct_video(video_bytes)
                 local_id = int(time.time())
@@ -1140,7 +1097,8 @@ class NanodeOTSubmitVideoEdit(Operator):
             self.report({'ERROR'}, props.status)
             return {'CANCELLED'}
 
-        props.model = 'gemini-omni-flash-preview'
+        if not is_omni_model(props.model):
+            props.model = DEFAULT_VIDEO_MODEL
         props.task = 'edit'
         props.resolution = '720p'
         props.duration = str(duration)
@@ -1849,7 +1807,11 @@ def _draw_image_slot(layout, props, attr: str, label: str, target: str) -> None:
 
 
 def _video_model_label(model: str) -> str:
-    labels = {item[0]: item[1] for item in VIDEO_MODEL_ITEMS}
+    labels = {
+        "gemini-omni-1.1-flash": "Gemini Omni 1.1 Flash",
+        "gemini-omni-flash-preview": "Gemini Omni Flash",
+        **{item[0]: item[1] for item in VIDEO_MODEL_ITEMS},
+    }
     return labels.get(model, model or "Video")
 
 
@@ -1881,7 +1843,7 @@ def draw_video_history(
     visible = [
         index
         for index, item in enumerate(props.video_history)
-        if not omni_only or is_omni_model(item.model)
+        if not omni_only or is_omni_history_model(item.model)
     ]
     if not visible:
         layout.label(text="No generated videos", icon='INFO')
@@ -2074,14 +2036,13 @@ def _draw_video_editor(layout, context) -> None:
     duration_error = _edit_duration_validation_error(props, allow_probe=False)
     if duration_error:
         validation_error = duration_error
-    cost = get_video_cost('gemini-omni-flash-preview', 'edit', '720p', duration)
+    selected_model = props.model if is_omni_model(props.model) else DEFAULT_VIDEO_MODEL
+    cost = get_video_cost(selected_model, 'edit', '720p', duration)
     token = _get_configured_token(context)
     is_nanode = auth_utils.is_nanode_token(token)
     is_personal = auth_utils.is_google_api_key(token)
 
-    model = layout.row()
-    model.label(text="Model")
-    model.label(text="Gemini Omni Flash")
+    layout.prop(props, "model")
     if is_personal:
         layout.label(text="Personal Google API / 720p", icon='PREFERENCES')
     else:

@@ -84,6 +84,8 @@ def set_image_in_all_editors(image, mode='VIEW'):
                 for space in area.spaces:
                     if space.type == 'IMAGE_EDITOR':
                         space.image = image
+                        if getattr(image, 'channels', 3) == 4 and hasattr(space, 'display_channels'):
+                            space.display_channels = 'COLOR_ALPHA'
                         if mode:
                             space.mode = mode
                         area.tag_redraw()
@@ -695,6 +697,7 @@ class FullRenderThread(threading.Thread):
         # Store original settings
         original_filepath = scene.render.filepath
         original_use_nodes = scene.use_nodes
+        original_media_type = getattr(scene.render.image_settings, 'media_type', None)
         original_file_format = scene.render.image_settings.file_format
         original_color_mode = scene.render.image_settings.color_mode
         
@@ -706,6 +709,8 @@ class FullRenderThread(threading.Thread):
         try:
             # Configure render settings
             scene.render.filepath = depth_file_path
+            if hasattr(scene.render.image_settings, 'media_type'):
+                scene.render.image_settings.media_type = 'IMAGE'
             scene.render.image_settings.file_format = 'PNG'
             scene.render.image_settings.color_mode = 'BW'
             
@@ -772,8 +777,19 @@ class FullRenderThread(threading.Thread):
             # Restore settings
             scene.render.filepath = original_filepath
             scene.use_nodes = original_use_nodes
-            scene.render.image_settings.file_format = original_file_format
-            scene.render.image_settings.color_mode = original_color_mode
+            if original_media_type is not None and hasattr(scene.render.image_settings, 'media_type'):
+                try:
+                    scene.render.image_settings.media_type = original_media_type
+                except TypeError:
+                    pass
+            for attr, val in (
+                ('file_format', original_file_format),
+                ('color_mode', original_color_mode),
+            ):
+                try:
+                    setattr(scene.render.image_settings, attr, val)
+                except TypeError:
+                    pass
 
 def stop_thread_manager():
     """Stop the thread manager (call on addon unregister)"""

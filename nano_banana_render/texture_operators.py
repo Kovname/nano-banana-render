@@ -22,7 +22,7 @@ from . import texture_pipeline as pipe
 from . import beta_api
 from . import auth_utils
 from .threading_utils import execute_in_main_thread
-from .model_config import MODEL_MAP, get_image_cost
+from .model_config import MODEL_MAP, get_image_cost, get_unsupported_resolution_message
 
 
 # Helpers
@@ -327,7 +327,7 @@ class BananaOTTextureDraft(Operator):
             self.report({'ERROR'}, "Prompt too short")
             return {'CANCELLED'}
         if _get_cost(props) <= 0:
-            self.report({'ERROR'}, "Selected model supports 1K only")
+            self.report({'ERROR'}, get_unsupported_resolution_message(props.ai_model))
             return {'CANCELLED'}
 
         try:
@@ -614,7 +614,7 @@ class BananaOTTextureEnhance(Operator):
         total = _get_cost(props) * n
 
         if _get_cost(props) <= 0:
-            self.report({'ERROR'}, "Selected model supports 1K only")
+            self.report({'ERROR'}, get_unsupported_resolution_message(props.ai_model))
             return {'CANCELLED'}
 
         if props.beta_balance >= 0 and props.beta_balance < total:

@@ -22,7 +22,15 @@ import uuid
 from datetime import datetime
 
 from . import auth_utils
-from .model_config import MODEL_MAP, supports_image_resolution
+from .model_config import (
+    DEFAULT_VIDEO_MODEL,
+    MODEL_MAP,
+    get_unsupported_resolution_message,
+    is_omni_model,
+    normalize_background_mode,
+    supports_image_resolution,
+    supports_native_alpha,
+)
 
 # Model name mapping
 
@@ -79,14 +87,20 @@ class BananaOTRender(bpy.types.Operator):
     def execute(self, context):
         scene = context.scene
         engine = scene.render.engine
+        props = scene.gemini_render if hasattr(scene, 'gemini_render') else None
+        print(
+            f"[NANO BANANA] banana.ai_render invoked "
+            f"(engine={engine}, model={getattr(props, 'ai_model', '?')}, "
+            f"res={getattr(props, 'resolution', '?')}, bg={getattr(props, 'background_mode', '?')})"
+        )
 
         # If not Nano Banana engine, fall through to standard render
         if engine not in NANODE_RENDER_ENGINES:
             bpy.ops.render.render('INVOKE_DEFAULT')
             return {'FINISHED'}
 
-        props = scene.gemini_render if hasattr(scene, 'gemini_render') else None
         if not props:
+            print("[NANO BANANA] Cancelled: Nano Banana properties not found")
             self.report({'ERROR'}, "Nano Banana properties not found")
             return {'CANCELLED'}
 
@@ -96,15 +110,21 @@ class BananaOTRender(bpy.types.Operator):
         if prefs and hasattr(prefs.preferences, 'beta_token'):
             token = prefs.preferences.beta_token.strip()
         if not token:
-            self.report({'ERROR'}, "No beta token. Go to Edit → Preferences → Add-ons → Nano Banana")
+            msg = "No beta token. Go to Edit → Preferences → Add-ons → Nano Banana"
+            print(f"[NANO BANANA] Cancelled: {msg}")
+            self.report({'ERROR'}, msg)
             return {'CANCELLED'}
 
         if not scene.camera:
-            self.report({'ERROR'}, "No active camera in scene")
+            msg = "No active camera in scene"
+            print(f"[NANO BANANA] Cancelled: {msg}")
+            self.report({'ERROR'}, msg)
             return {'CANCELLED'}
 
         if not props.prompt.strip() or len(props.prompt.strip()) < 10:
-            self.report({'ERROR'}, "Prompt too short (minimum 10 characters)")
+            msg = "Prompt too short (minimum 10 characters)"
+            print(f"[NANO BANANA] Cancelled: {msg}")
+            self.report({'ERROR'}, msg)
             return {'CANCELLED'}
 
         if engine == 'NANO_BANANA' and auth_utils.is_nanode_token(token):
@@ -118,6 +138,7 @@ class BananaOTRender(bpy.types.Operator):
                     message = "Nanode login expired. Log in with Google again."
                 else:
                     message = f"Nanode server check failed: {exc.message}"
+                print(f"[NANO BANANA] Auth check failed ({exc.status_code}): {message}")
                 props.status_text = message
                 self.report({'ERROR'}, message)
                 return {'CANCELLED'}
@@ -185,8 +206,16 @@ class BananaOTRender(bpy.types.Operator):
             return {'FINISHED'}
 
         if not supports_image_resolution(props.ai_model, getattr(props, "resolution", "1024")):
-            self.report({'ERROR'}, "Selected model supports 1K only")
+            msg = get_unsupported_resolution_message(props.ai_model)
+            print(f"[NANO BANANA] Cancelled: {msg}")
+            self.report({'ERROR'}, msg)
             return {'CANCELLED'}
+
+        requested_bg = getattr(props, "background_mode", "AUTO")
+        use_transparent_capture = supports_native_alpha(props.ai_model) and (
+            requested_bg == 'TRANSPARENT'
+            or (requested_bg == 'AUTO' and bool(getattr(scene.render, "film_transparent", False)))
+        )
 
         # --- Step 1: Pre-capture viewport (NO render lock here!) ---
         from . import depth_utils
@@ -207,8 +236,8 @@ class BananaOTRender(bpy.types.Operator):
                     scene, props.mist_start, props.mist_depth, props.mist_falloff
                 )
             else:
-                print("[NANO BANANA] Pre-capturing EEVEE viewport...")
-                path = depth_renderer.render_regular_eevee(scene)
+                print(f"[NANO BANANA] Pre-capturing EEVEE viewport (transparent={use_transparent_capture})...")
+                path = depth_renderer.render_regular_eevee(scene, transparent_background=use_transparent_capture)
 
             _pre_capture['path'] = path
             _pre_capture['ready'] = True
@@ -219,6 +248,7 @@ class BananaOTRender(bpy.types.Operator):
             print(f"[NANO BANANA] Pre-capture done: {path}")
 
         except Exception as e:
+            print(f"[NANO BANANA] Viewport capture failed: {e}")
             self.report({'ERROR'}, f"Viewport capture failed: {e}")
             try:
                 depth_renderer.cleanup_temp_files()
@@ -268,6 +298,7 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
 
         # Check for pre-captured viewport data
         if not _pre_capture.get('ready') or not _pre_capture.get('path') or _pre_capture.get('engine') != 'NANO_BANANA':
+            print("[NANO BANANA] Render called without pre-capture — scheduling banana.ai_render()")
             # Called from menu (Render → Render Image) without pre-capture.
             # Return empty result, then schedule our operator to do it properly.
             render_w = int(scene.render.resolution_x * scene.render.resolution_percentage / 100)
@@ -277,7 +308,20 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
 
             def _trigger_proper_render():
                 try:
-                    bpy.ops.banana.ai_render()
+                    wm = bpy.context.window_manager
+                    override = {}
+                    for win in wm.windows:
+                        for area in win.screen.areas:
+                            if area.type == 'VIEW_3D':
+                                override = {"window": win, "screen": win.screen, "area": area}
+                                break
+                        if override:
+                            break
+                    if override:
+                        with bpy.context.temp_override(**override):
+                            bpy.ops.banana.ai_render()
+                    else:
+                        bpy.ops.banana.ai_render()
                 except Exception as e:
                     print(f"[NANO BANANA] Auto-trigger failed: {e}")
                 return None  # Don't repeat
@@ -294,7 +338,14 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
         from . import threading_utils
 
         render_mode = props.render_mode
-        model_name = MODEL_MAP.get(props.ai_model, 'gemini-3.1-flash-image')
+        model_name = MODEL_MAP.get(props.ai_model, 'gemini-nano-banana-3')
+        background_param = None
+        if supports_native_alpha(props.ai_model):
+            raw_bg = getattr(props, "background_mode", "AUTO")
+            if raw_bg == 'AUTO' and bool(getattr(scene.render, "film_transparent", False)):
+                background_param = "transparent"
+            else:
+                background_param = normalize_background_mode(raw_bg)
 
         # --- Call via Beta Server ---
         gen_type = 'render_eevee' if render_mode == 'EEVEE' else 'render_depth'
@@ -345,7 +396,8 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                     reference_image_path=reference_path,
                     is_color_render=is_color,
                     width=width,
-                    height=height
+                    height=height,
+                    background=background_param,
                 )
                 
             else:
@@ -357,7 +409,8 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 full_prompt = prompt_builder._build_prompt(
                     props.prompt,
                     has_reference=bool(reference_path),
-                    is_color_render=is_color
+                    is_color_render=is_color,
+                    background=background_param,
                 )
                 
                 image_data, generation_id, new_balance = beta_api.generate(
@@ -369,6 +422,7 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                     width=width,
                     height=height,
                     user_prompt=props.prompt,
+                    background=background_param,
                 )
     
                 # Update balance and generation tracking for rating UI
@@ -404,10 +458,12 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 threading_utils.execute_in_main_thread(_show_popup)
                 self.report({'ERROR'}, f"Not enough credits: need {credits_needed}, have {credits_available}")
             else:
+                print(f"[NANO BANANA] ERROR: Beta server ({e.status_code}): {e.message}")
                 self.report({'ERROR'}, f"Beta server: {e.message}")
             return
             
         except Exception as e:
+            print(f"[NANO BANANA] ERROR: {type(e).__name__}: {e}")
             if type(e).__name__ == "GeminiAPIError":
                 self.report({'ERROR'}, f"Google API Error: {str(e)}")
             else:
@@ -472,7 +528,16 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
             temp_image.pixels.foreach_get(source)
 
             if channels == 4:
-                rgba = source
+                # Blender Render Result Combined pass uses premultiplied alpha
+                try:
+                    import numpy as np
+                    arr = np.frombuffer(source, dtype=np.float32).reshape((pixel_count, 4)).copy()
+                    if float(arr[:, 3].min()) < 0.999:
+                        arr[:, :3] *= arr[:, 3:4]
+                    rgba = array('f')
+                    rgba.frombytes(arr.tobytes())
+                except Exception:
+                    rgba = source
             else:
                 rgba = array('f', [0.0]) * (pixel_count * 4)
                 for index in range(pixel_count):
@@ -1328,6 +1393,8 @@ class NanodeOmniRenderEngine(bpy.types.RenderEngine):
                 style_reference_index,
             )
             aspect_ratio = _normalize_video_aspect_ratio(getattr(props, "omni_aspect_ratio", "16:9"))
+            raw_omni_model = getattr(props, "omni_model", DEFAULT_VIDEO_MODEL) or DEFAULT_VIDEO_MODEL
+            omni_model = raw_omni_model if is_omni_model(raw_omni_model) else DEFAULT_VIDEO_MODEL
 
             if auth_utils.is_google_api_key(token):
                 self.update_stats("", "Generating Omni video with personal Google API...")
@@ -1342,12 +1409,13 @@ class NanodeOmniRenderEngine(bpy.types.RenderEngine):
                     reference_image_paths=reference_paths,
                     video_path=capture_path if media_type == 'video' else None,
                     match_source_duration=match_source_duration,
+                    model=omni_model,
                 )
                 output_path = _persist_omni_result(video_bytes)
                 local_job = {
                     "entry_id": f"local:{int(time.time() * 1000)}",
                     "id": int(time.time()),
-                    "model": "gemini-omni-flash-preview",
+                    "model": omni_model,
                     "task": task,
                     "status": "succeeded",
                     "duration_seconds": duration,
@@ -1370,7 +1438,7 @@ class NanodeOmniRenderEngine(bpy.types.RenderEngine):
                 _set_omni_status(scene, "Queueing Omni video...", output_url="")
                 response = beta_api.create_video_job(
                     prompt=omni_prompt,
-                    model="gemini-omni-flash-preview",
+                    model=omni_model,
                     task=task,
                     duration_seconds=duration,
                     resolution="720p",
@@ -1454,6 +1522,8 @@ def _finalize_render_in_main_thread(image_data: bytes, prompt: str, scene, elaps
         result_img = bpy.data.images.load(temp_path)
         result_img.name = result_img_name
         result_img.colorspace_settings.name = 'sRGB'
+        if result_img.channels == 4 and hasattr(result_img, "alpha_mode"):
+            result_img.alpha_mode = 'STRAIGHT'
         result_img.pack()
 
         _pre_capture['result_image'] = result_img_name
@@ -1479,6 +1549,8 @@ def _finalize_render_in_main_thread(image_data: bytes, prompt: str, scene, elaps
                     for space in area.spaces:
                         if space.type == 'IMAGE_EDITOR' and getattr(space.image, 'name', '') == 'Render Result':
                             space.image = ai_img
+                            if ai_img.channels == 4 and hasattr(space, "display_channels"):
+                                space.display_channels = 'COLOR_ALPHA'
                 area.tag_redraw()
 
 
@@ -1508,6 +1580,8 @@ def _save_render_to_history(image_data: bytes, user_prompt: str, scene):
 
     img = bpy.data.images.load(permanent_path)
     img.name = permanent_name
+    if img.channels == 4 and hasattr(img, "alpha_mode"):
+        img.alpha_mode = 'STRAIGHT'
     img.pack()
     img.use_fake_user = True
     print(f"[NANO BANANA] History image packed: {permanent_name}")

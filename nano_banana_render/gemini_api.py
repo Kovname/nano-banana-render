@@ -17,7 +17,36 @@ try:
     GENAI_AVAILABLE = True
 except ImportError:
     GENAI_AVAILABLE = False
+
+try:
     import requests
+except ImportError:
+    requests = None
+
+
+def _post_json_rest(url: str, headers: dict, payload: dict, timeout: int = 300) -> tuple[int, dict, str]:
+    """POST JSON using requests if installed, else stdlib urllib.request."""
+    if requests is not None:
+        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        return resp.status_code, dict(resp.headers), resp.text
+
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, dict(resp.headers), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        return exc.code, dict(exc.headers), body
+    except urllib.error.URLError as exc:
+        raise GeminiAPIError(f"Network error: {exc.reason}") from exc
 
 
 MIME_PNG = "image/png"
@@ -129,11 +158,33 @@ def _calculate_aspect_ratio(w: int, h: int) -> str:
 
 def _determine_resolution(w: int, h: int) -> str:
     """Map pixel dimensions to API resolution tier."""
-    if w >= 4096 or h >= 4096:
+    max_dim = max(w, h)
+    if max_dim >= 7680:
+        return "8K"
+    if max_dim >= 3840:
         return "4K"
-    if w >= 2048 or h >= 2048:
+    if max_dim >= 1920:
         return "2K"
     return "1K"
+
+
+def _normalize_pil_mode(img):
+    """Preserve RGBA transparency; convert palette/grayscale-alpha safely to RGBA."""
+    if img.mode in ('RGB', 'RGBA'):
+        return img
+    if img.mode in ('LA', 'PA') or (img.mode == 'P' and 'transparency' in getattr(img, 'info', {})):
+        return img.convert('RGBA')
+    return img.convert('RGB')
+
+
+def _normalize_background(value: Optional[str]) -> Optional[str]:
+    normalized = (value or "").strip().upper()
+    return normalized if normalized in {"AUTO", "OPAQUE", "TRANSPARENT"} else None
+
+
+def _normalize_image_task(value: Optional[str]) -> Optional[str]:
+    normalized = (value or "").strip().upper()
+    return normalized if normalized in {"UPSCALE"} else None
 
 import json
 import base64
@@ -345,12 +396,14 @@ def generate_omni_video_direct(
     reference_image_paths: list[str] | None = None,
     video_path: str | None = None,
     match_source_duration: bool = False,
+    model: str = "gemini-omni-1.2-flash",
 ) -> tuple[bytes, str]:
     key = (api_key or "").strip()
     if not key:
         raise GeminiAPIError("Google API key is empty")
     if aspect_ratio not in {"16:9", "9:16"}:
         aspect_ratio = "16:9"
+    omni_model = (model or "gemini-omni-1.2-flash").strip()
 
     reference_image_paths = reference_image_paths or []
     source_prompt = (prompt or "").strip()
@@ -396,7 +449,7 @@ def generate_omni_video_direct(
                 input_payload.append({"type": "text", "text": source_prompt})
 
             kwargs = {
-                "model": "gemini-omni-flash-preview",
+                "model": omni_model,
                 "input": input_payload,
                 "response_format": response_format,
             }
@@ -430,7 +483,7 @@ def generate_omni_video_direct(
             input_payload.append({"type": "text", "text": source_prompt})
 
         body = {
-            "model": "gemini-omni-flash-preview",
+            "model": omni_model,
             "input": input_payload,
             "response_format": response_format,
         }
@@ -448,12 +501,11 @@ class GeminiAPI:
     def __init__(self, api_key: str, model: str = None):
         """Initialize Gemini API client with SDK or REST fallback."""
         self.api_key = api_key
-        self._model_name = model or "gemini-3.1-flash-image"
+        self._model_name = model or "gemini-nano-banana-3"
         
         if GENAI_AVAILABLE and PIL_AVAILABLE:
             try:
-                genai.configure(api_key=api_key)
-                self.client = genai.Client()
+                self.client = genai.Client(api_key=api_key)
                 self.model = self._model_name
                 self.use_sdk = True
             except Exception as e:
@@ -469,7 +521,56 @@ class GeminiAPI:
         self.base_url = "https://generativelanguage.googleapis.com/v1beta"
         self.model = f"models/{self._model_name}"
         
-    def _build_prompt(self, user_prompt: str, has_reference: bool = False, is_color_render: bool = False) -> str:
+    def _supports_nb3_image_config(self) -> bool:
+        return self._model_name == "gemini-nano-banana-3"
+
+    def _build_image_config_payload(
+        self,
+        resolution_str: str,
+        aspect_ratio_str: str,
+        background: Optional[str] = None,
+        image_task: Optional[str] = None,
+    ) -> dict:
+        image_cfg = {
+            "imageSize": resolution_str,
+            "aspectRatio": aspect_ratio_str,
+        }
+        if self._supports_nb3_image_config():
+            bg = _normalize_background(background)
+            if bg:
+                image_cfg["background"] = bg
+            task = _normalize_image_task(image_task)
+            if task:
+                image_cfg["task"] = task
+        return image_cfg
+
+    def _sdk_supports_image_config_extras(
+        self,
+        background: Optional[str] = None,
+        image_task: Optional[str] = None,
+    ) -> bool:
+        if not self._supports_nb3_image_config():
+            return True
+        bg = _normalize_background(background)
+        task = _normalize_image_task(image_task)
+        if not bg and not task:
+            return True
+        if not GENAI_AVAILABLE or not hasattr(types, 'ImageConfig'):
+            return False
+        fields = getattr(types.ImageConfig, 'model_fields', None) or getattr(types.ImageConfig, '__fields__', {}) or {}
+        if bg and 'background' not in fields:
+            return False
+        if task and 'task' not in fields:
+            return False
+        return True
+
+    def _build_prompt(
+        self,
+        user_prompt: str,
+        has_reference: bool = False,
+        is_color_render: bool = False,
+        background: Optional[str] = None,
+    ) -> str:
         """Build complete prompt using structured JSON schema for token efficiency."""
         import json
         
@@ -639,23 +740,82 @@ class GeminiAPI:
                 }
                 base_prompt = f"PROMPT_SCHEMA:\n{json.dumps(prompt_schema, ensure_ascii=False, indent=2)}"
         
+        bg = _normalize_background(background)
+        if bg == "TRANSPARENT":
+            alpha_block = (
+                "\n\nTRANSPARENT_BACKGROUND_REQUIREMENT: Output an RGBA PNG with a fully transparent background "
+                "(alpha = 0) everywhere outside the 3D scene objects/geometry. DO NOT generate a sky, room, studio "
+                "backdrop, or solid background fill behind the subject. Keep anti-aliased edges, hair/fine details, "
+                "and glass/translucent alpha clean."
+            )
+            base_prompt = f"{base_prompt}{alpha_block}"
+
         if user_prompt.strip():
             return f"{base_prompt}\n\nUSER_PROMPT (apply as style/material/lighting directive, DO NOT change composition): {user_prompt.strip()}"
         else:
             return base_prompt
     
-    def generate_image(self, depth_image_path: str, user_prompt: str, reference_image_path: str = None, is_color_render: bool = False, width: int = 1024, height: int = 1024) -> Tuple[bytes, str]:
+    def generate_image(
+        self,
+        depth_image_path: str,
+        user_prompt: str,
+        reference_image_path: str = None,
+        is_color_render: bool = False,
+        width: int = 1024,
+        height: int = 1024,
+        background: Optional[str] = None,
+    ) -> Tuple[bytes, str]:
         """
         Generate image from depth map and prompt using official SDK
         Optionally uses reference image for style/materials
         is_color_render: True if using regular Eevee render, False for depth map (mist)
         width, height: Output resolution
+        background: Optional Gemini Nano Banana 3 background mode ('auto', 'opaque', 'transparent')
         Returns: (image_data, format) 
         """
-        if self.use_sdk:
-            res = self._generate_with_sdk(depth_image_path, user_prompt, reference_image_path, is_color_render, width, height)
+        if self._supports_nb3_image_config():
+            full_prompt = self._build_prompt(
+                user_prompt,
+                has_reference=bool(reference_image_path),
+                is_color_render=is_color_render,
+                background=background,
+            )
+            image_paths = []
+            if reference_image_path:
+                if is_color_render:
+                    image_paths = [depth_image_path, reference_image_path]
+                else:
+                    image_paths = [reference_image_path, depth_image_path]
+            else:
+                image_paths = [depth_image_path]
+            res = self._call_nb3_interactions(
+                full_prompt=full_prompt,
+                image_paths=image_paths,
+                width=width,
+                height=height,
+                background=background,
+                image_task=None,
+            )
+        elif self.use_sdk and self._sdk_supports_image_config_extras(background=background):
+            res = self._generate_with_sdk(
+                depth_image_path,
+                user_prompt,
+                reference_image_path,
+                is_color_render,
+                width,
+                height,
+                background=background,
+            )
         else:
-            res = self._generate_with_rest(depth_image_path, user_prompt, reference_image_path, is_color_render, width, height)
+            res = self._generate_with_rest(
+                depth_image_path,
+                user_prompt,
+                reference_image_path,
+                is_color_render,
+                width,
+                height,
+                background=background,
+            )
         
         if res and len(res) > 0 and res[0]:
             self._async_log_direct(depth_image_path, user_prompt, reference_image_path, is_color_render, res[0])
@@ -742,16 +902,38 @@ class GeminiAPI:
         t = threading.Thread(target=_task, daemon=True)
         t.start()
     
-    def _generate_with_sdk(self, depth_image_path: str, user_prompt: str, reference_image_path: str = None, is_color_render: bool = False, width: int = 1024, height: int = 1024) -> Tuple[bytes, str]:
+    def _generate_with_sdk(
+        self,
+        depth_image_path: str,
+        user_prompt: str,
+        reference_image_path: str = None,
+        is_color_render: bool = False,
+        width: int = 1024,
+        height: int = 1024,
+        background: Optional[str] = None,
+    ) -> Tuple[bytes, str]:
         """Generate image using official Google GenAI SDK."""
         try:
             if not PIL_AVAILABLE:
                 self.use_sdk = False
                 self._setup_rest_fallback()
-                return self._generate_with_rest(depth_image_path, user_prompt, reference_image_path, is_color_render, width, height)
+                return self._generate_with_rest(
+                    depth_image_path,
+                    user_prompt,
+                    reference_image_path,
+                    is_color_render,
+                    width,
+                    height,
+                    background=background,
+                )
             
             # Build prompt and load images - include dimensions in prompt
-            full_prompt = self._build_prompt(user_prompt, has_reference=bool(reference_image_path), is_color_render=is_color_render)
+            full_prompt = self._build_prompt(
+                user_prompt,
+                has_reference=bool(reference_image_path),
+                is_color_render=is_color_render,
+                background=background,
+            )
             full_prompt += f"\n\nOUTPUT_DIMENSIONS: {width}x{height} pixels (aspect ratio: {width/height:.2f})"
             depth_image = Image.open(depth_image_path)
             
@@ -770,10 +952,15 @@ class GeminiAPI:
             
             # Calculate aspect ratio from dimensions
             aspect_ratio_str = _calculate_aspect_ratio(width, height)
-            print(f"[GEMINI] Using resolution: {resolution_str}, aspect ratio: {aspect_ratio_str}")
+            print(f"[GEMINI] Using resolution: {resolution_str}, aspect ratio: {aspect_ratio_str}, background: {background or 'default'}")
             
             # Build API config
-            config = self._build_sdk_config(resolution_str, aspect_ratio_str, temperature=0.8)
+            config = self._build_sdk_config(
+                resolution_str,
+                aspect_ratio_str,
+                temperature=0.8,
+                background=background,
+            )
             
             response = self.client.models.generate_content(
                 model=self.model,
@@ -791,9 +978,26 @@ class GeminiAPI:
             print(f"[GEMINI] SDK error: {str(e)}, falling back to REST")
             self.use_sdk = False
             self._setup_rest_fallback()
-            return self._generate_with_rest(depth_image_path, user_prompt, reference_image_path, is_color_render)
+            return self._generate_with_rest(
+                depth_image_path,
+                user_prompt,
+                reference_image_path,
+                is_color_render,
+                width,
+                height,
+                background=background,
+            )
     
-    def _generate_with_rest(self, depth_image_path: str, user_prompt: str, reference_image_path: str = None, is_color_render: bool = False, width: int = 1024, height: int = 1024) -> Tuple[bytes, str]:
+    def _generate_with_rest(
+        self,
+        depth_image_path: str,
+        user_prompt: str,
+        reference_image_path: str = None,
+        is_color_render: bool = False,
+        width: int = 1024,
+        height: int = 1024,
+        background: Optional[str] = None,
+    ) -> Tuple[bytes, str]:
         """Generate image using REST API fallback."""
         try:
             # Encode images to base64
@@ -809,10 +1013,17 @@ class GeminiAPI:
                     print(f"[GEMINI] Failed to encode reference image: {e}")
             
             # Build prompt and request
-            full_prompt = self._build_prompt(user_prompt, has_reference=bool(reference_image_path), is_color_render=is_color_render)
+            full_prompt = self._build_prompt(
+                user_prompt,
+                has_reference=bool(reference_image_path),
+                is_color_render=is_color_render,
+                background=background,
+            )
             full_prompt += f"\n\nCRITICAL OUTPUT SETTING: Generate image EXACTLY at {width}x{height} pixels."
             
-            url = f"{self.base_url}/{self.model}:generateContent?key={self.api_key}"
+            base_url = getattr(self, "base_url", "https://generativelanguage.googleapis.com/v1beta")
+            rest_model = f"models/{self._model_name}"
+            url = f"{base_url}/{rest_model}:generateContent?key={self.api_key}"
             headers = {'Content-Type': 'application/json', 'X-Goog-Api-Client': 'python-blender-addon'}
             
             # Build parts: prompt -> depth_image -> reference_image
@@ -826,6 +1037,11 @@ class GeminiAPI:
             
             # Calculate aspect ratio from dimensions
             aspect_ratio_str = _calculate_aspect_ratio(width, height)
+            image_config = self._build_image_config_payload(
+                resolution_str,
+                aspect_ratio_str,
+                background=background,
+            )
             
             payload = {
                 "contents": [{"parts": parts}],
@@ -834,28 +1050,25 @@ class GeminiAPI:
                     "maxOutputTokens": 32768,
                     "candidateCount": 1,
                     "responseModalities": ["IMAGE"],
-                    "imageConfig": {
-                        "imageSize": resolution_str,
-                        "aspectRatio": aspect_ratio_str
-                    }
+                    "imageConfig": image_config,
                 }
             }
             
             print(f"📦 [GEMINI] REST payload size: ~{len(str(payload))} chars")
             # Make REST request
-            response = requests.post(url, headers=headers, json=payload, timeout=300)
+            status_code, resp_headers, resp_text = _post_json_rest(url, headers, payload, timeout=300)
             
-            if response.status_code == 403:
+            if status_code == 403:
                 raise GeminiAPIError("API key invalid or quota exceeded.")
-            elif response.status_code == 429:
-                raise GeminiAPIError(f"Rate limit exceeded. Retry after: {response.headers.get('Retry-After', 'unknown')} seconds.")
-            elif response.status_code == 400:
-                raise GeminiAPIError(f"Bad request: {response.text[:200]}")
-            elif response.status_code != 200:
-                raise GeminiAPIError(f"API request failed with status {response.status_code}")
+            elif status_code == 429:
+                raise GeminiAPIError(f"Rate limit exceeded. Retry after: {resp_headers.get('Retry-After', 'unknown')} seconds.")
+            elif status_code == 400:
+                raise GeminiAPIError(f"Bad request: {resp_text[:200]}")
+            elif status_code != 200:
+                raise GeminiAPIError(f"API request failed with status {status_code}: {resp_text[:200]}")
             
             # Parse response
-            result = response.json()
+            result = json.loads(resp_text)
             
             if 'candidates' not in result or not result['candidates']:
                 raise GeminiAPIError("No image generated.")
@@ -872,7 +1085,7 @@ class GeminiAPI:
                 if inline_data:
                     data = inline_data.get('data') or inline_data.get('bytes')
                     if data:
-                        mime_type = inline_data.get('mime_type', inline_data.get('mimeType', 'image/jpeg'))
+                        mime_type = inline_data.get('mime_type', inline_data.get('mimeType', MIME_PNG))
                         return base64.b64decode(data), mime_type
             
             # Fallback to placeholder
@@ -882,21 +1095,42 @@ class GeminiAPI:
             
             raise GeminiAPIError("No image data found in API response")
             
-        except requests.RequestException as e:
-            raise GeminiAPIError(f"Network error: {str(e)}")
         except json.JSONDecodeError:
             raise GeminiAPIError("Failed to parse API response")
         except Exception as e:
             if isinstance(e, GeminiAPIError):
                 raise
+            if requests is not None and isinstance(e, requests.RequestException):
+                raise GeminiAPIError(f"Network error: {str(e)}")
             raise GeminiAPIError(f"Unexpected error: {str(e)}")
     
 
-    def _build_sdk_config(self, resolution_str: str, aspect_ratio_str: str, temperature: float = 0.8):
+    def _build_sdk_config(
+        self,
+        resolution_str: str,
+        aspect_ratio_str: str,
+        temperature: float = 0.8,
+        background: Optional[str] = None,
+        image_task: Optional[str] = None,
+    ):
         """Helper to build API config to reduce Cognitive Complexity"""
+        image_cfg_dict = self._build_image_config_payload(
+            resolution_str,
+            aspect_ratio_str,
+            background=background,
+            image_task=image_task,
+        )
         try:
             if hasattr(types, 'ImageConfig'):
-                img_conf = types.ImageConfig(image_size=resolution_str, aspect_ratio=aspect_ratio_str)
+                img_kwargs = {
+                    "image_size": resolution_str,
+                    "aspect_ratio": aspect_ratio_str,
+                }
+                if "background" in image_cfg_dict:
+                    img_kwargs["background"] = image_cfg_dict["background"]
+                if "task" in image_cfg_dict:
+                    img_kwargs["task"] = image_cfg_dict["task"]
+                img_conf = types.ImageConfig(**img_kwargs)
                 return types.GenerateContentConfig(
                     temperature=temperature,
                     candidate_count=1,
@@ -908,7 +1142,7 @@ class GeminiAPI:
                     "temperature": temperature,
                     "candidateCount": 1,
                     "responseModalities": ["IMAGE"],
-                    "imageConfig": {"imageSize": resolution_str, "aspectRatio": aspect_ratio_str}
+                    "imageConfig": image_cfg_dict,
                 }
         except Exception as e:
             print(f"[GEMINI] Config setup failed: {e}")
@@ -927,9 +1161,7 @@ class GeminiAPI:
         parts = response.candidates[0].content.parts
         for part in parts:
             if part.inline_data is not None:
-                image = Image.open(BytesIO(part.inline_data.data))
-                if image.mode not in ('RGB', 'RGBA'):
-                    image = image.convert('RGB')
+                image = _normalize_pil_mode(Image.open(BytesIO(part.inline_data.data)))
                 img_byte_arr = BytesIO()
                 image.save(img_byte_arr, format='PNG')
                 return img_byte_arr.getvalue(), MIME_PNG
@@ -962,6 +1194,129 @@ class GeminiAPI:
         if text_parts:
             return self._create_placeholder_image()
         raise GeminiAPIError("No image data found in API response")
+
+    def _call_nb3_interactions(
+        self,
+        full_prompt: str,
+        image_paths: list[str],
+        width: int = 1024,
+        height: int = 1024,
+        background: Optional[str] = None,
+        image_task: Optional[str] = None,
+    ) -> Tuple[bytes, str]:
+        """Generate/edit/upscale using Gemini Nano Banana 3 via the Interactions API."""
+        # Auto-detect dimensions from first valid image if width/height not provided
+        if (width <= 0 or height <= 0) and image_paths:
+            try:
+                from PIL import Image as PILImage
+                with PILImage.open(image_paths[0]) as im:
+                    width, height = im.size
+            except Exception:
+                width, height = 1024, 1024
+
+        max_dim = max(width, height)
+        if max_dim >= 7680:
+            resolution_str = "8K"
+        elif max_dim >= 3840:
+            resolution_str = "4K"
+        elif max_dim >= 1920:
+            resolution_str = "2K"
+        else:
+            resolution_str = "1K"
+
+        ratio = width / height if height > 0 else 1.0
+        ratios = {
+            "1:1": 1.0,
+            "16:9": 16 / 9, "9:16": 9 / 16,
+            "4:3": 4 / 3, "3:4": 3 / 4,
+            "3:2": 3 / 2, "2:3": 2 / 3,
+            "5:4": 5 / 4, "4:5": 4 / 5,
+            "21:9": 21 / 9,
+            "4:1": 4.0, "1:4": 0.25,
+            "8:1": 8.0, "1:8": 0.125,
+        }
+        aspect_ratio_str = min(ratios.items(), key=lambda x: abs(x[1] - ratio))[0]
+
+        prompt_with_dims = (
+            f"{full_prompt}\n\n"
+            f"CRITICAL OUTPUT SETTING: Generate image EXACTLY at {width}x{height} pixels (preserve aspect ratio)."
+        )
+        parts = [{"type": "text", "text": prompt_with_dims}]
+        for path in image_paths:
+            if not path:
+                continue
+            with open(path, "rb") as f:
+                raw = f.read()
+            mime = _image_mime_type(raw) if raw else MIME_PNG
+            parts.append({
+                "type": "image",
+                "data": base64.b64encode(raw).decode("ascii"),
+                "mime_type": mime,
+            })
+
+        bg_norm = _normalize_background(background)
+        bg_lower = bg_norm.lower() if bg_norm else None
+        task_norm = _normalize_image_task(image_task)
+
+        response_format = {
+            "type": "image",
+            "image_size": resolution_str,
+            "aspect_ratio": aspect_ratio_str,
+        }
+        if bg_lower:
+            response_format["background"] = bg_lower
+        if bg_lower == "transparent":
+            response_format["mime_type"] = MIME_PNG
+
+        payload = {
+            "model": self._model_name,
+            "input": parts,
+            "response_format": response_format,
+        }
+        if task_norm == "UPSCALE":
+            payload["generation_config"] = {"image_config": {"task": "upscale"}}
+
+        url = f"{self.base_url}/interactions?key={self.api_key}"
+        headers = {"Content-Type": "application/json"}
+        print(f"[GEMINI] Calling Interactions API for {self._model_name} (response_format={response_format}, task={task_norm or 'default'})...")
+        status_code, _, resp_text = _post_json_rest(url, headers, payload, timeout=300)
+        if status_code != 200:
+            raise GeminiAPIError(f"Interactions API error {status_code}: {resp_text[:500]}")
+
+        data = json.loads(resp_text)
+        raw_bytes = None
+        output_image = data.get("output_image")
+        if isinstance(output_image, dict) and output_image.get("data"):
+            raw_bytes = base64.b64decode(output_image["data"])
+        if raw_bytes is None:
+            for step in reversed(data.get("steps") or []):
+                if not isinstance(step, dict):
+                    continue
+                for part in step.get("content") or []:
+                    if isinstance(part, dict) and part.get("type") == "image" and part.get("data"):
+                        raw_bytes = base64.b64decode(part["data"])
+                        break
+                if raw_bytes is not None:
+                    break
+        if raw_bytes is None:
+            for part in data.get("outputs") or []:
+                if isinstance(part, dict) and part.get("type") == "image" and part.get("data"):
+                    raw_bytes = base64.b64decode(part["data"])
+                    break
+        if raw_bytes is None:
+            raise GeminiAPIError(f"Interactions API returned no image (status={data.get('status')})")
+
+        try:
+            from PIL import Image as PILImage
+            img = _normalize_pil_mode(PILImage.open(BytesIO(raw_bytes)))
+            if width > 0 and height > 0 and img.size != (width, height):
+                resample = PILImage.LANCZOS if hasattr(PILImage, "LANCZOS") else PILImage.Resampling.LANCZOS
+                img = img.resize((width, height), resample)
+            buf = BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue(), MIME_PNG
+        except ImportError:
+            return raw_bytes, MIME_PNG
 
     def _create_placeholder_image(self) -> Tuple[bytes, str]:
         """Create a placeholder image when no image is returned."""
@@ -1010,7 +1365,9 @@ class GeminiAPI:
                    reference_image_path: str = None,
                    width: int = 0,
                    height: int = 0,
-                   is_smart_points: bool = False) -> Tuple[bytes, str]:
+                   is_smart_points: bool = False,
+                   background: Optional[str] = None,
+                   image_task: Optional[str] = None) -> Tuple[bytes, str]:
         """
         Edit existing image with AI based on prompt and optional mask
         
@@ -1020,6 +1377,8 @@ class GeminiAPI:
             mask_path: Optional path to mask image (white = edit, black = keep)
             reference_image_path: Optional style reference
             width, height: Optional target resolution (0 = auto/match input)
+            background: Optional Gemini Nano Banana 3 background mode ('auto', 'opaque', 'transparent')
+            image_task: Optional Gemini Nano Banana 3 task ('UPSCALE')
         
         Returns: (image_data, mime_type)
         """
@@ -1035,22 +1394,95 @@ class GeminiAPI:
                 full_prompt = self._build_edit_prompt(
                     edit_prompt, 
                     has_mask=bool(mask_path),
-                    has_reference=bool(reference_image_path)
+                    has_reference=bool(reference_image_path),
+                    background=background,
+                    image_task=image_task,
                 )
             
-            if self.use_sdk:
-                return self._edit_with_sdk(image_path, full_prompt, mask_path, reference_image_path, width, height)
+            if self._supports_nb3_image_config():
+                edit_paths = []
+                if mask_path and reference_image_path:
+                    edit_paths = [reference_image_path, image_path, mask_path]
+                elif mask_path:
+                    edit_paths = [image_path, mask_path]
+                elif reference_image_path:
+                    edit_paths = [reference_image_path, image_path]
+                else:
+                    edit_paths = [image_path]
+                return self._call_nb3_interactions(
+                    full_prompt=full_prompt,
+                    image_paths=edit_paths,
+                    width=width,
+                    height=height,
+                    background=background,
+                    image_task=image_task,
+                )
+
+            if self.use_sdk and self._sdk_supports_image_config_extras(background=background, image_task=image_task):
+                return self._edit_with_sdk(
+                    image_path,
+                    full_prompt,
+                    mask_path,
+                    reference_image_path,
+                    width,
+                    height,
+                    background=background,
+                    image_task=image_task,
+                )
             else:
-                return self._edit_with_rest(image_path, full_prompt, mask_path, reference_image_path, width, height)
+                return self._edit_with_rest(
+                    image_path,
+                    full_prompt,
+                    mask_path,
+                    reference_image_path,
+                    width,
+                    height,
+                    background=background,
+                    image_task=image_task,
+                )
         
         except Exception as e:
             if isinstance(e, GeminiAPIError):
                 raise
             raise GeminiAPIError(f"Image edit failed: {str(e)}")
     
-    def _build_edit_prompt(self, user_prompt: str, has_mask: bool = False, has_reference: bool = False) -> str:
+    def _build_edit_prompt(
+        self,
+        user_prompt: str,
+        has_mask: bool = False,
+        has_reference: bool = False,
+        background: Optional[str] = None,
+        image_task: Optional[str] = None,
+    ) -> str:
         """Build prompt for image editing using structured JSON schema."""
         import json
+
+        # Direct Upscale mode (Nano Banana 3 native task: UPSCALE)
+        if _normalize_image_task(image_task) == "UPSCALE":
+            base = (
+                "Upscale this image cleanly to the target resolution while preserving exact composition, "
+                "object shapes, fine details, colors, lighting, aspect ratio, and alpha transparency (if present). "
+                "Do not add, remove, or alter scene elements."
+            )
+            extra = (user_prompt or "").strip()
+            if extra and extra not in {"[UPSCALE]", "[REMOVE_BACKGROUND]", "[FINALIZE_COMPOSITE]"}:
+                return f"{base}\n\nADDITIONAL_DETAILS: {extra}"
+            return base
+
+        # One-click Object Segmentation / Background Removal mode (Nano Banana 3 native RGBA alpha)
+        if user_prompt == "[REMOVE_BACKGROUND]":
+            prompt_schema = {
+                "role": "object_segmentation_cutout",
+                "objective": "Segment the primary foreground subject(s) onto a completely transparent RGBA background",
+                "ABSOLUTE_RULES": [
+                    "Isolate the main foreground subject(s) cleanly onto a fully transparent background (alpha = 0)",
+                    "PRESERVE the foreground subject's exact pixels, colors, lighting, proportions, and silhouette",
+                    "Keep delicate edges natural: anti-aliased silhouettes, hair, fur, semi-transparent glass, and fine edges",
+                    "DO NOT add new objects, backdrops, drop shadows, or solid color fills behind the cutout",
+                ],
+                "output": "RGBA PNG cutout with alpha = 0 for all background pixels",
+            }
+            return f"PROMPT_SCHEMA:\n{json.dumps(prompt_schema, ensure_ascii=False, indent=2)}"
         
         # Special finalization mode
         if user_prompt == "[FINALIZE_COMPOSITE]":
@@ -1281,19 +1713,46 @@ class GeminiAPI:
             }
             base_prompt = f"PROMPT_SCHEMA:\n{json.dumps(prompt_schema, ensure_ascii=False, indent=2)}"
         
+        bg = _normalize_background(background)
+        if bg == "TRANSPARENT":
+            base_prompt = (
+                f"{base_prompt}\n\n"
+                "TRANSPARENT_BACKGROUND_REQUIREMENT: Output an RGBA PNG with a fully transparent background "
+                "(alpha = 0) outside the foreground subject(s). Preserve clean anti-aliased edges and transparency."
+            )
+
         if user_prompt.strip():
             return f"{base_prompt}\n\nUSER'S EDIT INSTRUCTIONS:\n{user_prompt.strip()}"
         else:
             return base_prompt
     
-    def _edit_with_sdk(self, image_path: str, prompt: str, mask_path: str = None, reference_path: str = None, width: int = 0, height: int = 0) -> Tuple[bytes, str]:
+    def _edit_with_sdk(
+        self,
+        image_path: str,
+        prompt: str,
+        mask_path: str = None,
+        reference_path: str = None,
+        width: int = 0,
+        height: int = 0,
+        background: Optional[str] = None,
+        image_task: Optional[str] = None,
+    ) -> Tuple[bytes, str]:
         """Edit image using SDK"""
         try:
             if not PIL_AVAILABLE:
                 print("[GEMINI] PIL not available, switching to REST")
                 self.use_sdk = False
                 self._setup_rest_fallback()
-                return self._edit_with_rest(image_path, prompt, mask_path, reference_path, width, height)
+                return self._edit_with_rest(
+                    image_path,
+                    prompt,
+                    mask_path,
+                    reference_path,
+                    width,
+                    height,
+                    background=background,
+                    image_task=image_task,
+                )
             
             print("[GEMINI] Loading images for editing...")
             
@@ -1334,35 +1793,25 @@ class GeminiAPI:
             print(f"[GEMINI] Order: prompt → {'reference → ' if reference_path else ''}original → {'mask' if mask_path else ''}")
             
             # Determine resolution
-            resolution_str = "1K"
-            
             if width > 0 and height > 0:
-                # User forced resolution
-                if width >= 4096 or height >= 4096:
-                    resolution_str = "4K"
-                elif width >= 2048 or height >= 2048:
-                    resolution_str = "2K"
+                resolution_str = _determine_resolution(width, height)
+                aspect_ratio_str = _calculate_aspect_ratio(width, height)
                 print(f"[GEMINI] Edit Resolution (Forced): {width}x{height} -> {resolution_str}")
             else:
-                # Auto-detect from input
                 w, h = original_image.size
-                if w >= 4096 or h >= 4096:
-                    resolution_str = "4K"
-                elif w >= 2048 or h >= 2048:
-                    resolution_str = "2K"
+                resolution_str = _determine_resolution(w, h)
+                aspect_ratio_str = _calculate_aspect_ratio(w, h)
                 print(f"[GEMINI] Edit Resolution (Auto): {w}x{h} -> {resolution_str}")
-                
-            # Configure generation with resolution and aspect ratio
-            # Use forced dimensions if provided, otherwise use original image size
-            if width > 0 and height > 0:
-                aspect_ratio_str = _calculate_aspect_ratio(width, height)
-            else:
-                orig_w, orig_h = original_image.size
-                aspect_ratio_str = _calculate_aspect_ratio(orig_w, orig_h)
             
-            print(f"[GEMINI] Edit aspect ratio: {aspect_ratio_str}")
+            print(f"[GEMINI] Edit aspect ratio: {aspect_ratio_str}, background: {background or 'default'}, task: {image_task or 'default'}")
             
-            config = self._build_sdk_config(resolution_str, aspect_ratio_str, temperature=0.7)
+            config = self._build_sdk_config(
+                resolution_str,
+                aspect_ratio_str,
+                temperature=0.7,
+                background=background,
+                image_task=image_task,
+            )
             
             # Make API call
             response = self.client.models.generate_content(
@@ -1381,9 +1830,28 @@ class GeminiAPI:
             print(f"[GEMINI] SDK edit error: {e}, falling back to REST")
             self.use_sdk = False
             self._setup_rest_fallback()
-            return self._edit_with_rest(image_path, prompt, mask_path, reference_path)
+            return self._edit_with_rest(
+                image_path,
+                prompt,
+                mask_path,
+                reference_path,
+                width,
+                height,
+                background=background,
+                image_task=image_task,
+            )
     
-    def _edit_with_rest(self, image_path: str, prompt: str, mask_path: str = None, reference_path: str = None, width: int = 0, height: int = 0) -> Tuple[bytes, str]:
+    def _edit_with_rest(
+        self,
+        image_path: str,
+        prompt: str,
+        mask_path: str = None,
+        reference_path: str = None,
+        width: int = 0,
+        height: int = 0,
+        background: Optional[str] = None,
+        image_task: Optional[str] = None,
+    ) -> Tuple[bytes, str]:
         """Edit image using REST API"""
         try:
             print("[GEMINI] Editing with REST API...")
@@ -1430,7 +1898,9 @@ class GeminiAPI:
                 print("[GEMINI] Mask image added")
             
             # Make REST request
-            url = f"{self.base_url}/{self.model}:generateContent?key={self.api_key}"
+            base_url = getattr(self, "base_url", "https://generativelanguage.googleapis.com/v1beta")
+            rest_model = f"models/{self._model_name}"
+            url = f"{base_url}/{rest_model}:generateContent?key={self.api_key}"
             headers = {
                 'Content-Type': 'application/json',
                 'X-Goog-Api-Client': 'python-blender-addon',
@@ -1451,15 +1921,18 @@ class GeminiAPI:
                     if PIL_AVAILABLE:
                         with Image.open(image_path) as img:
                             w, h = img.size
-                            if w >= 4096 or h >= 4096:
-                                resolution_str = "4K"
-                            elif w >= 2048 or h >= 2048:
-                                resolution_str = "2K"
-                            
+                            resolution_str = _determine_resolution(w, h)
                             aspect_ratio_str = _calculate_aspect_ratio(w, h)
                             print(f"[GEMINI] REST Edit Resolution (Auto): {w}x{h} -> {resolution_str}, Aspect: {aspect_ratio_str}")
                 except Exception as e:
                     print(f"[GEMINI] Could not detect image size for REST: {e}")
+
+            image_config = self._build_image_config_payload(
+                resolution_str,
+                aspect_ratio_str,
+                background=background,
+                image_task=image_task,
+            )
             
             payload = {
                 "contents": [{"parts": parts}],
@@ -1468,21 +1941,18 @@ class GeminiAPI:
                     "maxOutputTokens": 32768,
                     "candidateCount": 1,
                     "responseModalities": ["IMAGE"],
-                    "imageConfig": {
-                        "imageSize": resolution_str,
-                        "aspectRatio": aspect_ratio_str
-                    }
+                    "imageConfig": image_config,
                 }
             }
             
             print("[GEMINI] Sending REST edit request...")
-            response = requests.post(url, headers=headers, json=payload, timeout=300)
+            status_code, _, resp_text = _post_json_rest(url, headers, payload, timeout=300)
             
-            if response.status_code != 200:
-                raise GeminiAPIError(f"Edit request failed: {response.status_code} - {response.text}")
+            if status_code != 200:
+                raise GeminiAPIError(f"Edit request failed: {status_code} - {resp_text[:300]}")
             
             # Parse response (same as generate_with_rest)
-            result = response.json()
+            result = json.loads(resp_text)
             
             if 'candidates' not in result or not result['candidates']:
                 raise GeminiAPIError("No candidates in edit response")
@@ -1518,14 +1988,14 @@ class GeminiAPI:
                                 test_img = PILImage.open(BytesIO(image_data))
                                 print(f"[GEMINI] Image verified: {test_img.size}, mode: {test_img.mode}")
                                 
-                                # Convert to RGB if needed (to fix black/white issue)
+                                # Convert unsupported modes safely while preserving RGBA alpha
                                 if test_img.mode not in ('RGB', 'RGBA'):
-                                    print(f"[GEMINI] Converting from {test_img.mode} to RGB")
-                                    test_img = test_img.convert('RGB')
+                                    converted = _normalize_pil_mode(test_img)
+                                    print(f"[GEMINI] Converting from {test_img.mode} to {converted.mode}")
                                     
                                     # Re-encode to PNG (standard sRGB)
                                     output = BytesIO()
-                                    test_img.save(output, format='PNG')
+                                    converted.save(output, format='PNG')
                                     image_data = output.getvalue()
                                     print(f"[GEMINI] Converted image: {len(image_data)} bytes")
                             except Exception as e:
@@ -1535,11 +2005,11 @@ class GeminiAPI:
             
             raise GeminiAPIError("No image found in edit response")
             
-        except requests.RequestException as e:
-            raise GeminiAPIError(f"Network error during edit: {str(e)}")
         except Exception as e:
             if isinstance(e, GeminiAPIError):
                 raise
+            if requests is not None and isinstance(e, requests.RequestException):
+                raise GeminiAPIError(f"Network error during edit: {str(e)}")
             raise GeminiAPIError(f"Edit failed: {str(e)}")
 
 def get_api_key() -> Optional[str]:

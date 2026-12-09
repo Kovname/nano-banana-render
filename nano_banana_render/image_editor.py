@@ -9,7 +9,17 @@ import time
 from typing import Optional
 from bpy.types import Panel, PropertyGroup, Operator
 from bpy.props import StringProperty, BoolProperty, CollectionProperty, IntProperty, PointerProperty, EnumProperty
-from .model_config import IMAGE_MODEL_ITEMS, MODEL_MAP, get_image_cost, supports_image_resolution
+from .model_config import (
+    IMAGE_BACKGROUND_ITEMS,
+    IMAGE_MODEL_ITEMS,
+    MODEL_MAP,
+    get_image_cost,
+    get_unsupported_resolution_message,
+    normalize_background_mode,
+    supports_direct_upscale,
+    supports_image_resolution,
+    supports_native_alpha,
+)
 
 # Smart Points — lazy import to keep module order clean
 from . import smart_points as _sp
@@ -73,13 +83,8 @@ class ImageEditorProperties(PropertyGroup):
     ai_model: EnumProperty(
         name="Model",
         description="Select which AI model to use for editing",
-        items=[
-            ('NANO_BANANA_2_LITE', "Nano Banana 2 Lite", "gemini-3.1-flash-lite-image - fastest, 1K only"),
-            ('NANO_BANANA_2', "Nano Banana 2", "gemini-3.1-flash-image - Fast, balanced quality"),
-            ('NANO_BANANA_PRO', "Nano Banana Pro", "gemini-3-pro-image - Highest quality, slower"),
-            ('NANO_BANANA', "Nano Banana", "gemini-2.5-flash-image — Basic, fastest (1K only)"),
-        ],
-        default='NANO_BANANA_PRO',
+        items=IMAGE_MODEL_ITEMS,
+        default='NANO_BANANA_3',
     )
     
     # Session history (kept in memory only - not saved in blend file)
@@ -177,7 +182,16 @@ class ImageEditorProperties(PropertyGroup):
             ('1024', "1K Base", "Scale to 1K base (preserves aspect ratio)"),
             ('2048', "2K Base", "Scale to 2K base (preserves aspect ratio)"),
             ('4096', "4K Base", "Scale to 4K base (preserves aspect ratio)"),
+            ('8192', "8K Base", "Scale to 8K base — Nano Banana 3 only"),
         ],
+        default='AUTO',
+    )
+
+    # Background / Native Alpha transparency (Nano Banana 3)
+    background_mode: bpy.props.EnumProperty(
+        name="Background",
+        description="Output background mode — Transparent generates native RGBA PNG alpha (Nano Banana 3)",
+        items=IMAGE_BACKGROUND_ITEMS,
         default='AUTO',
     )
     
@@ -240,7 +254,7 @@ class NANO_BANANA_PT_ImageEditor(Panel):
             row.scale_y = 0.8
             if cost is None:
                 row.alert = True
-                row.label(text="Selected model supports 1K only", icon='ERROR')
+                row.label(text=get_unsupported_resolution_message(props.ai_model), icon='ERROR')
             else:
                 row.label(text=f"Cost: {cost} credits per render")
             
@@ -293,11 +307,20 @@ class NANO_BANANA_PT_ImageEditor(Panel):
         box.label(text="Output Resolution:", icon='FULLSCREEN_ENTER')
         box.prop(props, "resolution", text="")
         
-        # Warn if 2K/4K selected with Nano Banana
+        # Warn if selected resolution is unsupported by the active model
         if not supports_image_resolution(props.ai_model, props.resolution):
             row = box.row()
             row.alert = True
-            row.label(text="Selected model supports 1K only", icon='ERROR')
+            row.label(text=get_unsupported_resolution_message(props.ai_model), icon='ERROR')
+
+        # Native RGBA alpha background selector (Nano Banana 3)
+        bg_row = box.row()
+        bg_row.enabled = supports_native_alpha(props.ai_model)
+        bg_row.prop(props, "background_mode", text="Background")
+        if not supports_native_alpha(props.ai_model):
+            hint = box.row()
+            hint.scale_y = 0.75
+            hint.label(text="Select Nano Banana 3 for transparent RGBA", icon='INFO')
         
         # Edit prompt
         layout.separator()
@@ -413,7 +436,29 @@ class NANO_BANANA_PT_ImageEditor(Panel):
         box.label(text="Finalize & Adjust:", icon='IMAGE_RGB')
         col = box.column(align=True)
         col.scale_y = 1.3
+        col.enabled = not props.is_editing
         col.operator("nano_banana.finalize_composite", text="Finalize Composite")
+
+        # Nano Banana 3 native tools: Cutout (Alpha) + Direct Upscale
+        nb3_box = layout.box()
+        nb3_box.label(text="Nano Banana 3 Tools:", icon='IMAGE_ALPHA')
+        nb3_col = nb3_box.column(align=True)
+        nb3_col.scale_y = 1.25
+        nb3_ready = (
+            not props.is_editing
+            and supports_native_alpha(props.ai_model)
+            and supports_direct_upscale(props.ai_model)
+        )
+        nb3_col.enabled = nb3_ready
+        nb3_col.operator("nano_banana.remove_background", text="Remove Background (Alpha)", icon='IMAGE_ALPHA')
+
+        upscale_res = props.resolution if props.resolution in {'2048', '4096', '8192'} else '2048'
+        upscale_label = {'2048': '2K', '4096': '4K', '8192': '8K'}[upscale_res]
+        nb3_col.operator("nano_banana.upscale_image", text=f"Direct Upscale ({upscale_label})", icon='FULLSCREEN_ENTER')
+        if not supports_native_alpha(props.ai_model):
+            hint_row = nb3_box.row()
+            hint_row.scale_y = 0.75
+            hint_row.label(text="Select Nano Banana 3 to enable", icon='INFO')
         
         layout.separator()
         row = layout.row(align=True)
@@ -509,6 +554,11 @@ class NanoBananaOTApplyEdit(Operator):
     bl_idname = OP_APPLY_EDIT
     bl_label = "Apply AI Edit"
     bl_options = {'REGISTER'}
+
+    override_prompt: StringProperty(default="", options={'HIDDEN', 'SKIP_SAVE'})
+    image_task: StringProperty(default="", options={'HIDDEN', 'SKIP_SAVE'})
+    force_background: StringProperty(default="", options={'HIDDEN', 'SKIP_SAVE'})
+    force_resolution: StringProperty(default="", options={'HIDDEN', 'SKIP_SAVE'})
     
     def execute(self, context):
         props = context.window_manager.nano_banana_editor
@@ -518,14 +568,19 @@ class NanoBananaOTApplyEdit(Operator):
         if not image:
             self.report({'ERROR'}, MSG_NO_IMAGE)
             return {'CANCELLED'}
+
+        effective_resolution = self.force_resolution or props.resolution
+        effective_task = (self.image_task or "").strip().upper() or None
+        is_special_action = bool(self.override_prompt.strip()) or bool(effective_task)
         
         # Check if smart points provide a prompt
-        has_sp = (hasattr(props, 'use_smart_points') and props.use_smart_points
+        has_sp = (not is_special_action
+                  and hasattr(props, 'use_smart_points') and props.use_smart_points
                   and hasattr(props, 'smart_points') and len(props.smart_points) > 0
                   and all(pt.prompt.strip() for pt in props.smart_points))
         
         # Validate prompt
-        if not props.edit_prompt.strip() and not props.use_reference_image and not has_sp:
+        if not is_special_action and not props.edit_prompt.strip() and not props.use_reference_image and not has_sp:
             self.report({'ERROR'}, "Enter edit instructions or select reference image")
             return {'CANCELLED'}
         
@@ -536,9 +591,18 @@ class NanoBananaOTApplyEdit(Operator):
             self.report({'ERROR'}, "Beta token not set. Enter it in addon preferences.")
             return {'CANCELLED'}
 
-        if not supports_image_resolution(props.ai_model, props.resolution):
-            self.report({'ERROR'}, "Selected model supports 1K only")
+        if not supports_image_resolution(props.ai_model, effective_resolution):
+            self.report({'ERROR'}, get_unsupported_resolution_message(props.ai_model))
             return {'CANCELLED'}
+
+        requested_bg = self.force_background or getattr(props, 'background_mode', 'AUTO')
+        if self.force_background and self.force_background.upper() == 'TRANSPARENT' and not supports_native_alpha(props.ai_model):
+            self.report({'ERROR'}, "Transparent background (RGBA) requires Nano Banana 3")
+            return {'CANCELLED'}
+        if effective_task == "UPSCALE" and not supports_direct_upscale(props.ai_model):
+            self.report({'ERROR'}, "Direct Upscale requires Nano Banana 3")
+            return {'CANCELLED'}
+        background_param = normalize_background_mode(requested_bg) if supports_native_alpha(props.ai_model) else None
         
         # Start edit in background thread
         props.is_editing = True
@@ -635,9 +699,9 @@ class NanoBananaOTApplyEdit(Operator):
                     image.filepath_raw = original_filepath
                     image.file_format = original_file_format
             
-            # Get reference image path if provided
+            # Get reference image path if provided (skip for direct upscale / background removal)
             reference_path = None
-            if props.use_reference_image and props.reference_image:
+            if not is_special_action and props.use_reference_image and props.reference_image:
                 reference_path = os.path.join(temp_dir, "reference.png")
                 
                 # Save reference using PIL (same sRGB-safe method as main image)
@@ -684,9 +748,9 @@ class NanoBananaOTApplyEdit(Operator):
                         ref_image.filepath_raw = ref_original_filepath
                         ref_image.file_format = ref_original_format
             
-            # Get inpainting guide if enabled
+            # Get inpainting guide if enabled (skip for direct upscale / background removal)
             inpaint_guide_path = None
-            if props.use_inpainting:
+            if not is_special_action and props.use_inpainting:
                 # Extract user's drawing as guide for AI
                 inpaint_guide_path = self._extract_inpaint_guide(image, temp_dir)
                 if not inpaint_guide_path:
@@ -696,8 +760,12 @@ class NanoBananaOTApplyEdit(Operator):
                 print(f"[NANO BANANA] Extracted inpaint guide: {inpaint_guide_path}")
             
             # ── Smart Points: build composite & override prompt ──
-            user_prompt = props.edit_prompt
-            api_prompt = props.edit_prompt
+            if self.override_prompt.strip():
+                user_prompt = self.override_prompt.strip()
+                api_prompt = self.override_prompt.strip()
+            else:
+                user_prompt = props.edit_prompt
+                api_prompt = props.edit_prompt
             sp_json_str = ""
             
             if has_sp:
@@ -727,7 +795,7 @@ class NanoBananaOTApplyEdit(Operator):
             final_image_path = image_path
             
             # Map model enum to API model name
-            model_name = MODEL_MAP.get(props.ai_model, 'gemini-3.1-flash-image')
+            model_name = MODEL_MAP.get(props.ai_model, 'gemini-nano-banana-3')
             
             # Get auth token (Google API key or beta token)
             token = prefs.preferences.beta_token.strip() if prefs else ""
@@ -744,9 +812,11 @@ class NanoBananaOTApplyEdit(Operator):
                 original_image_name=image.name,
                 temp_dir=temp_dir,
                 smart_points_json=sp_json_str,
-                size_params=(props.resolution, (image.size[0], image.size[1])),
+                size_params=(effective_resolution, (image.size[0], image.size[1])),
                 model_name=model_name,
                 is_smart_points=has_sp,
+                background=background_param,
+                image_task=effective_task,
             )
             
             thread.start()
@@ -873,13 +943,61 @@ class NanoBananaOTFinalizeComposite(Operator):
             self.report({'ERROR'}, "No image to finalize")
             return {'CANCELLED'}
         
-        # Set special finalization prompt
-        props.edit_prompt = "[FINALIZE_COMPOSITE]"
-        
-        # Call apply edit with special mode
-        bpy.ops.nano_banana.apply_edit()
+        # Call apply edit with special mode without overwriting user prompt
+        bpy.ops.nano_banana.apply_edit(override_prompt="[FINALIZE_COMPOSITE]")
         
         self.report({'INFO'}, "Finalizing composite - unifying colors, contrast, lighting...")
+        return {'FINISHED'}
+
+
+class NanoBananaOTRemoveBackground(Operator):
+    """Segment foreground subject onto a native transparent RGBA background (Nano Banana 3)"""
+    bl_idname = "nano_banana.remove_background"
+    bl_label = "Remove Background (Alpha)"
+    bl_description = "Isolate the foreground subject onto a transparent RGBA PNG background using Nano Banana 3"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        props = context.window_manager.nano_banana_editor
+        if not context.space_data or context.space_data.type != 'IMAGE_EDITOR' or not context.space_data.image:
+            self.report({'ERROR'}, MSG_NO_IMAGE)
+            return {'CANCELLED'}
+        if not supports_native_alpha(props.ai_model):
+            self.report({'ERROR'}, "Remove Background requires Nano Banana 3")
+            return {'CANCELLED'}
+
+        bpy.ops.nano_banana.apply_edit(
+            override_prompt="[REMOVE_BACKGROUND]",
+            force_background="transparent",
+        )
+        self.report({'INFO'}, "Extracting subject onto transparent RGBA background...")
+        return {'FINISHED'}
+
+
+class NanoBananaOTUpscaleImage(Operator):
+    """Direct AI upsampling to 2K, 4K, or 8K with Nano Banana 3"""
+    bl_idname = "nano_banana.upscale_image"
+    bl_label = "Direct Upscale"
+    bl_description = "Upscale image to 2K, 4K, or 8K while preserving composition and aspect ratio (Nano Banana 3)"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        props = context.window_manager.nano_banana_editor
+        if not context.space_data or context.space_data.type != 'IMAGE_EDITOR' or not context.space_data.image:
+            self.report({'ERROR'}, MSG_NO_IMAGE)
+            return {'CANCELLED'}
+        if not supports_direct_upscale(props.ai_model):
+            self.report({'ERROR'}, "Direct Upscale requires Nano Banana 3")
+            return {'CANCELLED'}
+
+        target_res = props.resolution if props.resolution in {'2048', '4096', '8192'} else '2048'
+        label = {'2048': '2K', '4096': '4K', '8192': '8K'}[target_res]
+        bpy.ops.nano_banana.apply_edit(
+            override_prompt="[UPSCALE]",
+            image_task="UPSCALE",
+            force_resolution=target_res,
+        )
+        self.report({'INFO'}, f"Upscaling image directly to {label} with Nano Banana 3...")
         return {'FINISHED'}
 
 
@@ -907,11 +1025,15 @@ class NanoBananaOTRerenderImage(Operator):
         # Get last edit from history
         last_edit = props.edit_history[-1]
         
-        # Reload prompt from last edit
-        props.edit_prompt = last_edit.prompt
-        
-        # Trigger edit operator
-        bpy.ops.nano_banana.apply_edit()
+        if last_edit.prompt == "[REMOVE_BACKGROUND]":
+            bpy.ops.nano_banana.remove_background()
+        elif last_edit.prompt == "[UPSCALE]":
+            bpy.ops.nano_banana.upscale_image()
+        elif last_edit.prompt == "[FINALIZE_COMPOSITE]":
+            bpy.ops.nano_banana.finalize_composite()
+        else:
+            props.edit_prompt = last_edit.prompt
+            bpy.ops.nano_banana.apply_edit()
         
         self.report({'INFO'}, "Re-rendering with previous settings...")
         return {'FINISHED'}
@@ -1039,11 +1161,14 @@ class NanoBananaOTConvertRenderResult(Operator):
             
             # Store current settings
             old_settings = scene.render.image_settings
+            old_media_type = getattr(old_settings, 'media_type', None)
             old_format = old_settings.file_format
             old_mode = old_settings.color_mode
             old_depth = old_settings.color_depth
             
             # Force standard PNG settings
+            if hasattr(old_settings, 'media_type'):
+                old_settings.media_type = 'IMAGE'
             old_settings.file_format = 'PNG'
             old_settings.color_mode = 'RGBA'
             old_settings.color_depth = '8'
@@ -1052,9 +1177,20 @@ class NanoBananaOTConvertRenderResult(Operator):
                 image.save_render(temp_path, scene=scene)
             finally:
                 # Restore settings
-                old_settings.file_format = old_format
-                old_settings.color_mode = old_mode
-                old_settings.color_depth = old_depth
+                if old_media_type is not None and hasattr(old_settings, 'media_type'):
+                    try:
+                        old_settings.media_type = old_media_type
+                    except TypeError:
+                        pass
+                for attr, val in (
+                    ('file_format', old_format),
+                    ('color_mode', old_mode),
+                    ('color_depth', old_depth),
+                ):
+                    try:
+                        setattr(old_settings, attr, val)
+                    except TypeError:
+                        pass
             
             # Create new image
             new_image_name = f"Editable_Render_{len(bpy.data.images)}"
@@ -1419,6 +1555,8 @@ classes = (
     NanoBananaCopyPrompt,
     NanoBananaOTApplyEdit,
     NanoBananaOTFinalizeComposite,
+    NanoBananaOTRemoveBackground,
+    NanoBananaOTUpscaleImage,
     NanoBananaOTConvertRenderResult,
     NanoBananaOTSwitchToPaint,
     NanoBananaOTApplyInpaint,

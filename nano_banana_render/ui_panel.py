@@ -8,12 +8,17 @@ from typing import Callable, Any, Optional
 from bpy.types import PropertyGroup, Panel
 from bpy.props import StringProperty, BoolProperty, EnumProperty, FloatProperty, IntProperty, CollectionProperty, PointerProperty
 from .model_config import (
+    DEFAULT_VIDEO_MODEL,
+    IMAGE_BACKGROUND_ITEMS,
     IMAGE_MODEL_ITEMS,
     OMNI_DURATION_ITEMS,
     VIDEO_ASPECT_ITEMS,
+    VIDEO_MODEL_ITEMS,
     get_image_cost,
     get_omni_cost,
+    get_unsupported_resolution_message,
     supports_image_resolution,
+    supports_native_alpha,
 )
 from . import auth_utils
 
@@ -87,13 +92,8 @@ class GeminiRenderProperties(PropertyGroup):
     ai_model: EnumProperty(
         name="Model",
         description="Select which AI model to use for rendering",
-        items=[
-            ('NANO_BANANA_2_LITE', "Nano Banana 2 Lite", "gemini-3.1-flash-lite-image - fastest, 1K only"),
-            ('NANO_BANANA_2', "Nano Banana 2", "gemini-3.1-flash-image - Fast, balanced quality"),
-            ('NANO_BANANA_PRO', "Nano Banana Pro", "gemini-3-pro-image - Highest quality, slower"),
-            ('NANO_BANANA', "Nano Banana", "gemini-2.5-flash-image — Basic, fastest"),
-        ],
-        default='NANO_BANANA_PRO',
+        items=IMAGE_MODEL_ITEMS,
+        default='NANO_BANANA_3',
     )
     
     prompt: StringProperty(
@@ -134,8 +134,17 @@ class GeminiRenderProperties(PropertyGroup):
             ('1024', "1K", "Base 1024px (auto aspect ratio)"),
             ('2048', "2K", "High resolution 2048px"),
             ('4096', "4K", "Ultra high resolution 4096px"),
+            ('8192', "8K", "Cinema 8K resolution 8192px (Nano Banana 3 only)"),
         ],
         default='1024',
+    )
+
+    # Background / Native Alpha transparency (Nano Banana 3)
+    background_mode: EnumProperty(
+        name="Background",
+        description="Output background mode — Transparent generates native RGBA PNG alpha (Nano Banana 3)",
+        items=IMAGE_BACKGROUND_ITEMS,
+        default='AUTO',
     )
     
     # Mist Pass settings for depth rendering
@@ -219,6 +228,13 @@ class GeminiRenderProperties(PropertyGroup):
     )
 
     # ─── Beta Properties ──────────────────────────────────────
+    omni_model: EnumProperty(
+        name="Model",
+        description="Select which Omni video model to use",
+        items=VIDEO_MODEL_ITEMS,
+        default=DEFAULT_VIDEO_MODEL,
+    )
+
     omni_render_mode: EnumProperty(
         name="Source Render",
         description="Render source that Omni uses as geometry, camera, and motion guidance",
@@ -492,7 +508,7 @@ class BananaPTRenderPanel(Panel):
             row.scale_y = 0.7
             if cost is None:
                 row.alert = True
-                row.label(text="Selected model supports 1K only", icon='ERROR')
+                row.label(text=get_unsupported_resolution_message(props.ai_model), icon='ERROR')
             else:
                 row.label(text=f"Cost: {cost} credits per render")
         
@@ -570,6 +586,12 @@ class BananaPTRenderPanel(Panel):
             status_icon = 'TIME' if props.is_rendering else 'INFO'
             box.label(text=props.status_text, icon=status_icon)
 
+        # Direct AI Render button (same operator as F12)
+        layout.separator()
+        render_row = layout.row()
+        render_row.scale_y = 1.4
+        render_row.operator("banana.ai_render", text="AI Render (F12)", icon='RENDER_STILL')
+
 
 # ─── Prompt Sub-panel ───
 
@@ -621,11 +643,24 @@ class BananaPTRenderMode(Panel):
         layout.prop(props, "render_mode", text="Mode")
         layout.prop(props, "resolution")
         
-        # Warn if 2K/4K selected with a 1K-only image model.
+        # Warn if selected resolution is unsupported by the active model.
         if not supports_image_resolution(props.ai_model, props.resolution):
             row = layout.row()
             row.alert = True
-            row.label(text="Selected model supports 1K only", icon='ERROR')
+            row.label(text=get_unsupported_resolution_message(props.ai_model), icon='ERROR')
+
+        # Native RGBA alpha background selector (Nano Banana 3)
+        bg_row = layout.row()
+        bg_row.enabled = supports_native_alpha(props.ai_model)
+        bg_row.prop(props, "background_mode", text="Background")
+        if not supports_native_alpha(props.ai_model):
+            hint = layout.row()
+            hint.scale_y = 0.7
+            hint.label(text="Select Nano Banana 3 for transparent RGBA", icon='INFO')
+        elif props.background_mode == 'TRANSPARENT':
+            hint = layout.row()
+            hint.scale_y = 0.75
+            hint.label(text="Outputs native RGBA PNG with alpha", icon='IMAGE_ALPHA')
         
         # Show auto-detected dimensions
         _, _ = get_render_dimensions_from_scene(context)
@@ -664,9 +699,7 @@ class BananaPTOmniEngine(Panel):
         duration = props.omni_duration or '10'
         cost = get_omni_cost(task, duration)
 
-        model = layout.row()
-        model.label(text="Model")
-        model.label(text="Gemini Omni Flash")
+        layout.prop(props, "omni_model")
         row = layout.row()
         row.scale_y = 0.8
         if is_personal:
@@ -1359,7 +1392,7 @@ class BananaPTTexturingNpanel(Panel):
                 sub.scale_y = 0.7
                 if draft_cost <= 0:
                     sub.alert = True
-                    sub.label(text="Selected model supports 1K only", icon='ERROR')
+                    sub.label(text=get_unsupported_resolution_message(props.ai_model), icon='ERROR')
                 else:
                     sub.label(text=f"{draft_cost} credits (1 request)")
         else:

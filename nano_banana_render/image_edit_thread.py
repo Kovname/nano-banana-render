@@ -21,7 +21,9 @@ class ImageEditThread(threading.Thread):
                  smart_points_json: str = "",
                  size_params: tuple = ('AUTO', (1024, 1024)),
                  model_name: str = None,
-                 is_smart_points: bool = False):
+                 is_smart_points: bool = False,
+                 background: Optional[str] = None,
+                 image_task: Optional[str] = None):
         super().__init__(daemon=True)
         
         self.image_path = image_path
@@ -37,6 +39,8 @@ class ImageEditThread(threading.Thread):
         self.resolution, self.original_size = size_params
         self.model_name = model_name
         self.is_smart_points = is_smart_points
+        self.background = background
+        self.image_task = image_task
         
         self.result_image_data = None
         self.error_message = None
@@ -67,10 +71,12 @@ class ImageEditThread(threading.Thread):
                 
             # Determine target dimensions based on requested resolution
             max_dim = 1024
-            if self.resolution == '2048' or self.resolution == '2K':
-                max_dim = 2048
+            if self.resolution == '8192' or self.resolution == '8K':
+                max_dim = 8192
             elif self.resolution == '4096' or self.resolution == '4K':
                 max_dim = 4096
+            elif self.resolution == '2048' or self.resolution == '2K':
+                max_dim = 2048
             elif self.resolution == '1024' or self.resolution == '1K':
                 max_dim = 1024
             elif self.resolution == 'AUTO':
@@ -98,7 +104,9 @@ class ImageEditThread(threading.Thread):
                     reference_image_path=self.reference_path,
                     width=width,
                     height=height,
-                    is_smart_points=self.is_smart_points
+                    is_smart_points=self.is_smart_points,
+                    background=self.background,
+                    image_task=self.image_task,
                 )
                 generation_id = 0
                 new_balance = -1
@@ -116,15 +124,19 @@ class ImageEditThread(threading.Thread):
                     full_prompt = prompt_builder._build_edit_prompt(
                         self.api_prompt,
                         has_mask=bool(self.mask_path),
-                        has_reference=bool(self.reference_path)
+                        has_reference=bool(self.reference_path),
+                        background=self.background,
+                        image_task=self.image_task,
                     )
                 
-                print("[NANO BANANA] Calling beta_api.generate for INPAINT...")
+                gen_type = "upscale" if self.image_task == "UPSCALE" else "inpaint"
+                print(f"[NANO BANANA] Calling beta_api.generate for {gen_type.upper()}...")
                 print(f"  - Image: {self.image_path}")
                 print(f"  - Prompt: {full_prompt[:200]}...")
                 print(f"  - Mask: {self.mask_path}")
                 print(f"  - Reference: {self.reference_path}")
                 print(f"  - Smart Points: {self.is_smart_points}")
+                print(f"  - Background: {self.background or 'default'}, Task: {self.image_task or 'default'}")
                 
                 image_data, generation_id, new_balance = beta_api.generate(
                     prompt=full_prompt,
@@ -132,11 +144,13 @@ class ImageEditThread(threading.Thread):
                     input_image_path=self.image_path,
                     reference_image_path=self.reference_path,
                     mask_image_path=self.mask_path,
-                    gen_type="inpaint",
+                    gen_type=gen_type,
                     width=width,
                     height=height,
                     user_prompt=self.user_prompt,
                     is_smart_points=self.is_smart_points,
+                    background=self.background,
+                    image_task=self.image_task,
                 )
             
             print(f"[NANO BANANA] Edit completed: {len(image_data)} bytes")
@@ -184,7 +198,10 @@ class ImageEditThread(threading.Thread):
                         
                         out_bytes = io.BytesIO()
                         if result_img.mode not in ('RGB', 'RGBA'):
-                            result_img = result_img.convert('RGB')
+                            if result_img.mode in ('LA', 'PA') or (result_img.mode == 'P' and 'transparency' in getattr(result_img, 'info', {})):
+                                result_img = result_img.convert('RGBA')
+                            else:
+                                result_img = result_img.convert('RGB')
                         result_img.save(out_bytes, format='PNG')
                         image_data = out_bytes.getvalue()
                     else:
@@ -269,6 +286,9 @@ class ImageEditThread(threading.Thread):
                 if hasattr(new_image, 'colorspace_settings'):
                     new_image.colorspace_settings.name = 'sRGB'
                     print("[NANO BANANA] Set colorspace to sRGB")
+
+                if new_image.channels == 4 and hasattr(new_image, 'alpha_mode'):
+                    new_image.alpha_mode = 'STRAIGHT'
                 
                 new_image.pack()  # Pack into blend file
                 

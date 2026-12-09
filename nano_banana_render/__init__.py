@@ -2,7 +2,7 @@ bl_info = {
     "name": "Nanode AI Render Engine",
     "blender": (4, 5, 0),  # Minimum version, supports up to 5.0+
     "category": "Render", 
-    "version": (2, 8, 0),
+    "version": (2, 9, 0),
     "author": "Kovname",
     "description": "Generative Pipeline for Blender",
     "location": "Render Properties, Image Editor, and Nanode N-panel",
@@ -12,7 +12,7 @@ bl_info = {
 
 # Build number — increment this for hotfix releases without changing bl_info["version"].
 # The updater checks both version AND build number, so users get prompted even for same-version fixes.
-BUILD_NUMBER = 15
+BUILD_NUMBER = 18
 # Blender version compatibility helpers
 def get_blender_version():
     """Get Blender version as tuple (major, minor, patch)"""
@@ -97,11 +97,24 @@ from . import updater
 from . import history_previews
 
 def get_hwid_stable() -> str:
-    """Generate a stable 16-char Hardware ID hash based on MAC address."""
-    import uuid
+    """Generate a stable 16-char Hardware ID hash (MachineGuid on Windows, MAC fallback)."""
     import hashlib
-    mac = str(uuid.getnode()).encode('utf-8')
-    return hashlib.sha256(mac).hexdigest()[:16]
+    import platform
+    import uuid
+
+    raw_id = ""
+    if platform.system() == "Windows":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as key:
+                guid, _ = winreg.QueryValueEx(key, "MachineGuid")
+                if guid:
+                    raw_id = str(guid).strip()
+        except Exception:
+            pass
+    if not raw_id:
+        raw_id = str(uuid.getnode())
+    return hashlib.sha256(raw_id.encode('utf-8')).hexdigest()[:16]
 
 class NanoBananaPreferences(AddonPreferences):
     bl_idname = __name__

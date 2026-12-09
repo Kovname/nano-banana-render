@@ -267,6 +267,10 @@ class DepthRenderer:
             
             # Store original settings
             original_filepath = scene.render.filepath
+            original_media_type = getattr(scene.render.image_settings, 'media_type', None)
+            original_file_format = scene.render.image_settings.file_format
+            original_color_mode = scene.render.image_settings.color_mode
+            original_color_depth = scene.render.image_settings.color_depth
             original_shading_type = None
             original_render_pass = None
             original_use_scene_world = None
@@ -388,6 +392,8 @@ class DepthRenderer:
                 
                 # Set render output
                 scene.render.filepath = mist_output_path
+                if hasattr(scene.render.image_settings, 'media_type'):
+                    scene.render.image_settings.media_type = 'IMAGE'
                 scene.render.image_settings.file_format = 'PNG'
                 scene.render.image_settings.color_mode = 'BW'
                 scene.render.image_settings.color_depth = '16'
@@ -466,16 +472,31 @@ class DepthRenderer:
                     except Exception as e:
                         print(f"[GEMINI] Error restoring viewport: {e}")
                 
-                # Restore render filepath
+                # Restore render filepath and image settings
                 scene.render.filepath = original_filepath
+                if original_media_type is not None and hasattr(scene.render.image_settings, 'media_type'):
+                    try:
+                        scene.render.image_settings.media_type = original_media_type
+                    except TypeError:
+                        pass
+                for attr, val in (
+                    ('file_format', original_file_format),
+                    ('color_mode', original_color_mode),
+                    ('color_depth', original_color_depth),
+                ):
+                    try:
+                        setattr(scene.render.image_settings, attr, val)
+                    except TypeError:
+                        pass
                 
         except Exception as e:
             raise DepthRenderError(f"Viewport mist render failed: {str(e)}")
     
 
-    def render_regular_eevee(self, scene) -> str:
+    def render_regular_eevee(self, scene, transparent_background: bool = False) -> str:
         """
         Render using regular Eevee/Cycles - preserves colors, textures, lighting.
+        When transparent_background=True, enables film_transparent and captures RGBA PNG.
         Returns path to rendered image.
         """
         try:
@@ -494,9 +515,11 @@ class DepthRenderer:
             
             # Store original settings
             original_filepath = scene.render.filepath
+            original_media_type = getattr(scene.render.image_settings, 'media_type', None)
             original_file_format = scene.render.image_settings.file_format
             original_color_mode = scene.render.image_settings.color_mode
             original_color_depth = scene.render.image_settings.color_depth
+            original_film_transparent = getattr(scene.render, 'film_transparent', False)
             original_engine = scene.render.engine
             original_samples = None
             
@@ -554,10 +577,16 @@ class DepthRenderer:
                             scene.eevee.taa_render_samples = 64
                             print("[GEMINI] Set Eevee samples to 64 for quality")
                 
-                # Configure render output for viewport-like rendering (RGB, no alpha)
+                # Configure render output (RGBA with transparent film when alpha is requested, else RGB)
                 scene.render.filepath = render_path
+                if hasattr(scene.render.image_settings, 'media_type'):
+                    scene.render.image_settings.media_type = 'IMAGE'
                 scene.render.image_settings.file_format = 'PNG'
-                scene.render.image_settings.color_mode = 'RGB'  # RGB without alpha - like viewport
+                if transparent_background:
+                    scene.render.film_transparent = True
+                    scene.render.image_settings.color_mode = 'RGBA'
+                else:
+                    scene.render.image_settings.color_mode = 'RGB'  # RGB without alpha - like viewport
                 scene.render.image_settings.color_depth = '8'  # Standard 8-bit color
                 scene.render.image_settings.compression = 15  # PNG compression
                 
@@ -568,7 +597,7 @@ class DepthRenderer:
                 # scene.view_settings.exposure = 0.0
                 # scene.view_settings.gamma = 1.0
                 
-                print(f"[GEMINI] Render settings: {scene.render.engine}, color_mode=RGB, view_transform=Standard, resolution={scene.render.resolution_x}x{scene.render.resolution_y}")
+                print(f"[GEMINI] Render settings: {scene.render.engine}, color_mode={scene.render.image_settings.color_mode}, film_transparent={getattr(scene.render, 'film_transparent', False)}, view_transform=Standard, resolution={scene.render.resolution_x}x{scene.render.resolution_y}")
                 
                 # Ensure render resolution is good
                 print(f"[GEMINI] Resolution: {scene.render.resolution_x}x{scene.render.resolution_y} @ {scene.render.resolution_percentage}%")
@@ -620,8 +649,8 @@ class DepthRenderer:
                     if space_data.region_3d:
                         space_data.region_3d.view_perspective = 'CAMERA'
                         
-                    # Set up Eevee shading
-                    space_data.shading.type = 'MATERIAL' # Material Preview/Rendered
+                    # Set up Eevee shading (RENDERED respects film_transparent reliably)
+                    space_data.shading.type = 'RENDERED' if transparent_background else 'MATERIAL'
                     if hasattr(space_data.shading, 'use_scene_lights'):
                         space_data.shading.use_scene_lights = True
                     if hasattr(space_data.shading, 'use_scene_world'):
@@ -686,9 +715,22 @@ class DepthRenderer:
             finally:
                 # Restore original settings
                 scene.render.filepath = original_filepath
-                scene.render.image_settings.file_format = original_file_format
-                scene.render.image_settings.color_mode = original_color_mode
-                scene.render.image_settings.color_depth = original_color_depth
+                if original_media_type is not None and hasattr(scene.render.image_settings, 'media_type'):
+                    try:
+                        scene.render.image_settings.media_type = original_media_type
+                    except TypeError:
+                        pass
+                for attr, val in (
+                    ('file_format', original_file_format),
+                    ('color_mode', original_color_mode),
+                    ('color_depth', original_color_depth),
+                ):
+                    try:
+                        setattr(scene.render.image_settings, attr, val)
+                    except TypeError:
+                        pass
+                if hasattr(scene.render, 'film_transparent'):
+                    scene.render.film_transparent = original_film_transparent
                 scene.render.engine = original_engine
                 
                 # Restore color management settings
