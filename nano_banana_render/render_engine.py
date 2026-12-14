@@ -12,7 +12,9 @@ This avoids the render-lock issue where opengl() fails during F12.
 """
 
 import bpy
+import math
 import os
+import threading
 import time
 import tempfile
 import shutil
@@ -375,68 +377,109 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
         if prefs and hasattr(prefs.preferences, "beta_token"):
             token = prefs.preferences.beta_token.strip()
 
+        render_w = max(1, int(scene.render.resolution_x * scene.render.resolution_percentage / 100))
+        render_h = max(1, int(scene.render.resolution_y * scene.render.resolution_percentage / 100))
+
+        # Prepare worker call so RenderEngine thread stays responsive (live timer + AI aura + Esc cancel)
+        worker_state: dict = {"done": False, "image_data": None, "generation_id": 0, "new_balance": None, "error": None}
+        is_direct_key = auth_utils.is_google_api_key(token)
+
+        if is_direct_key:
+            def _update_direct_ui():
+                if hasattr(scene, 'gemini_render'):
+                    scene.gemini_render.beta_balance = -1
+                    scene.gemini_render.last_generation_id = 0
+                    scene.gemini_render.last_generation_rated = False
+            threading_utils.execute_in_main_thread(_update_direct_ui)
+
+        def _api_worker():
+            try:
+                from .gemini_api import GeminiAPI
+                is_color = (render_mode == 'EEVEE')
+                if is_direct_key:
+                    gemini = GeminiAPI(api_key=token, model=model_name)
+                    img_bytes, _ = gemini.generate_image(
+                        depth_image_path=depth_path,
+                        user_prompt=props.prompt,
+                        reference_image_path=reference_path,
+                        is_color_render=is_color,
+                        width=width,
+                        height=height,
+                        background=background_param,
+                    )
+                    worker_state["image_data"] = img_bytes
+                else:
+                    prompt_builder = GeminiAPI.__new__(GeminiAPI)
+                    full_prompt = prompt_builder._build_prompt(
+                        props.prompt,
+                        has_reference=bool(reference_path),
+                        is_color_render=is_color,
+                        background=background_param,
+                    )
+                    img_bytes, gen_id, new_bal = beta_api.generate(
+                        prompt=full_prompt,
+                        model=model_name,
+                        input_image_path=depth_path,
+                        reference_image_path=reference_path,
+                        gen_type=gen_type,
+                        width=width,
+                        height=height,
+                        user_prompt=props.prompt,
+                        background=background_param,
+                    )
+                    worker_state["image_data"] = img_bytes
+                    worker_state["generation_id"] = gen_id
+                    worker_state["new_balance"] = new_bal
+            except Exception as exc:
+                worker_state["error"] = exc
+            finally:
+                worker_state["done"] = True
+
+        # Open Render Result immediately so Blender ticks its native timer and displays live AI aura
+        result = self.begin_result(0, 0, render_w, render_h)
+        aura_ctx = _create_ai_aura_context(depth_path, render_w, render_h)
+
+        worker_thread = threading.Thread(target=_api_worker, daemon=True)
+        worker_thread.start()
+
         try:
-            if auth_utils.is_google_api_key(token):
-                # ─── Direct Google API Mode ───
-                from .gemini_api import GeminiAPI
-                
-                # Turn off beta UI elements for API key users
-                def _update_direct_ui():
-                    if hasattr(scene, 'gemini_render'):
-                        scene.gemini_render.beta_balance = -1  # Hide balance
-                        scene.gemini_render.last_generation_id = 0
-                        scene.gemini_render.last_generation_rated = False
-                threading_utils.execute_in_main_thread(_update_direct_ui)
-                
-                self.update_stats("", "Connecting directly to Google API...")
-                gemini = GeminiAPI(api_key=token, model=model_name)
-                is_color = (render_mode == 'EEVEE')
-                image_data, _ = gemini.generate_image(
-                    depth_image_path=depth_path,
-                    user_prompt=props.prompt,
-                    reference_image_path=reference_path,
-                    is_color_render=is_color,
-                    width=width,
-                    height=height,
-                    background=background_param,
-                )
-                
-            else:
-                # ─── Server Mode (Nanode API) ───
-                # Build prompt client-side (same logic as direct mode)
-                from .gemini_api import GeminiAPI
-                is_color = (render_mode == 'EEVEE')
-                prompt_builder = GeminiAPI.__new__(GeminiAPI)
-                full_prompt = prompt_builder._build_prompt(
-                    props.prompt,
-                    has_reference=bool(reference_path),
-                    is_color_render=is_color,
-                    background=background_param,
-                )
-                
-                image_data, generation_id, new_balance = beta_api.generate(
-                    prompt=full_prompt,
-                    model=model_name,
-                    input_image_path=depth_path,
-                    reference_image_path=reference_path,
-                    gen_type=gen_type,
-                    width=width,
-                    height=height,
-                    user_prompt=props.prompt,
-                    background=background_param,
-                )
-    
-                # Update balance and generation tracking for rating UI
+            frame_idx = 0
+            while not worker_state["done"]:
+                if self.test_break():
+                    self.end_result(result, cancel=True)
+                    return
+
+                elapsed_now = time.time() - render_start
+                progress = min(0.95, 1.0 - math.exp(-elapsed_now / 12.0))
+                self.update_progress(progress)
+                self.update_stats("", f"Nanode AI ({model_name}) | {elapsed_now:05.1f}s")
+
+                if aura_ctx is not None and frame_idx % 2 == 0:
+                    frame_buf = _render_ai_aura_frame(aura_ctx, elapsed_now)
+                    result.layers[0].passes["Combined"].rect.foreach_set(frame_buf)
+                    self.update_result(result)
+
+                frame_idx += 1
+                time.sleep(0.12)
+
+            if worker_state["error"] is not None:
+                self.end_result(result, cancel=True)
+                raise worker_state["error"]
+
+            image_data = worker_state["image_data"]
+            if not is_direct_key and worker_state["new_balance"] is not None:
+                gen_id = worker_state["generation_id"]
+                new_balance = worker_state["new_balance"]
+
                 def _update_beta_ui():
                     if hasattr(scene, 'gemini_render'):
                         scene.gemini_render.beta_balance = new_balance
-                        scene.gemini_render.last_generation_id = int(generation_id) if generation_id else 0
+                        scene.gemini_render.last_generation_id = int(gen_id) if gen_id else 0
                         scene.gemini_render.last_generation_rated = False
                 threading_utils.execute_in_main_thread(_update_beta_ui)
 
         except beta_api.BetaAPIError as e:
             if e.status_code == 402:
-                # Not enough credits — show popup
                 try:
                     import json
                     detail = json.loads(e.message) if isinstance(e.message, str) and e.message.startswith('{') else {}
@@ -445,7 +488,7 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 except (ValueError, KeyError):
                     credits_needed = 0
                     credits_available = 0
-                
+
                 def _show_popup():
                     try:
                         bpy.ops.banana.show_no_credits_popup(
@@ -455,14 +498,14 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                         )
                     except Exception as ex:
                         print(f"[NANO BANANA] Popup error: {ex}")
-                
+
                 threading_utils.execute_in_main_thread(_show_popup)
                 self.report({'ERROR'}, f"Not enough credits: need {credits_needed}, have {credits_available}")
             else:
                 print(f"[NANO BANANA] ERROR: Beta server ({e.status_code}): {e.message}")
                 self.report({'ERROR'}, f"Beta server: {e.message}")
             return
-            
+
         except Exception as e:
             print(f"[NANO BANANA] ERROR: {type(e).__name__}: {e}")
             if type(e).__name__ == "GeminiAPIError":
@@ -483,91 +526,193 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 pass
 
         if self.test_break():
+            self.end_result(result, cancel=True)
             return
 
         # --- Validate image data ---
         if not image_data or len(image_data) < 100:
+            self.end_result(result, cancel=True)
             self.report({'ERROR'}, f"AI returned empty or invalid image ({len(image_data) if image_data else 0} bytes)")
             return
 
-        # --- Display AI result directly in F12 render buffer ---
-        self.update_stats("", "Loading AI result...")
-
-        render_w = int(scene.render.resolution_x * scene.render.resolution_percentage / 100)
-        render_h = int(scene.render.resolution_y * scene.render.resolution_percentage / 100)
-
-        self._write_image_to_render_buffer(image_data, render_w, render_h)
+        # --- Display AI result directly in F12 render buffer (sRGB -> Linear corrected!) ---
+        self.update_stats("", "Finalizing AI result...")
+        self._write_image_to_render_buffer(image_data, render_w, render_h, existing_result=result)
 
         elapsed = time.time() - render_start
-        
+        self.update_progress(1.0)
+        self.update_stats("", f"Nanode AI done in {elapsed:.1f}s")
+
         def _process_result_main_thread():
             _finalize_render_in_main_thread(image_data, props.prompt, scene, elapsed)
 
         threading_utils.execute_in_main_thread(_process_result_main_thread)
 
-        self.update_stats("", f"AI render completed in {elapsed:.1f}s")
-
-
-    def _write_image_to_render_buffer(self, image_data: bytes, render_w: int, render_h: int):
-        """Write encoded image bytes into Blender's F12 render buffer."""
-        from array import array
-
-        temp_path = None
-        temp_image = None
+    def _write_image_to_render_buffer(self, image_data: bytes, render_w: int, render_h: int, existing_result=None):
+        """Write encoded sRGB PNG bytes into Blender's linear F12 render buffer (no double-gamma washout)."""
+        result = existing_result if existing_result is not None else self.begin_result(0, 0, render_w, render_h)
         try:
-            with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as file:
-                file.write(image_data)
-                temp_path = file.name
-
-            temp_image = bpy.data.images.load(temp_path, check_existing=False)
-            if tuple(temp_image.size) != (render_w, render_h):
-                temp_image.scale(render_w, render_h)
-
-            pixel_count = render_w * render_h
-            channels = max(1, int(temp_image.channels))
-            source = array('f', [0.0]) * (pixel_count * channels)
-            temp_image.pixels.foreach_get(source)
-
-            if channels == 4:
-                # Blender Render Result Combined pass uses premultiplied alpha
-                try:
-                    import numpy as np
-                    arr = np.frombuffer(source, dtype=np.float32).reshape((pixel_count, 4)).copy()
-                    if float(arr[:, 3].min()) < 0.999:
-                        arr[:, :3] *= arr[:, 3:4]
-                    rgba = array('f')
-                    rgba.frombytes(arr.tobytes())
-                except Exception:
-                    rgba = source
-            else:
-                rgba = array('f', [0.0]) * (pixel_count * 4)
-                for index in range(pixel_count):
-                    source_offset = index * channels
-                    target_offset = index * 4
-                    value = source[source_offset]
-                    rgba[target_offset] = value
-                    rgba[target_offset + 1] = source[source_offset + 1] if channels > 1 else value
-                    rgba[target_offset + 2] = source[source_offset + 2] if channels > 2 else value
-                    rgba[target_offset + 3] = source[source_offset + 3] if channels > 3 else 1.0
-
-            result = self.begin_result(0, 0, render_w, render_h)
-            result.layers[0].passes["Combined"].rect.foreach_set(rgba)
+            rgba_linear = _decode_image_bytes_to_linear_rgba(image_data, render_w, render_h)
+            result.layers[0].passes["Combined"].rect.foreach_set(rgba_linear)
             self.end_result(result)
         except Exception as e:
             print(f"[NANO BANANA] Render buffer write failed: {e}")
             try:
-                result = self.begin_result(0, 0, render_w, render_h)
                 self.end_result(result)
             except Exception as fallback_error:
-                print(f"[NANO BANANA] Empty render buffer fallback failed: {fallback_error}")
-        finally:
-            if temp_image and temp_image.name in bpy.data.images:
-                bpy.data.images.remove(temp_image)
-            if temp_path:
-                try:
-                    os.unlink(temp_path)
-                except OSError:
-                    pass
+                print(f"[NANO BANANA] Render buffer end fallback failed: {fallback_error}")
+
+
+def _srgb_to_linear_rgb(rgb):
+    """Exact IEC 61966-2-1 sRGB -> scene-linear conversion (prevents double-gamma washout in Render Result)."""
+    import numpy as np
+
+    c = np.clip(rgb, 0.0, 1.0)
+    return np.where(c <= 0.04045, c / 12.92, np.power((c + 0.055) / 1.055, 2.4)).astype(np.float32, copy=False)
+
+
+def _decode_image_bytes_to_linear_rgba(image_data: bytes, render_w: int, render_h: int):
+    """Decode sRGB PNG/JPG bytes into a flat float32 linear premultiplied RGBA buffer for Blender Combined.rect."""
+    from array import array
+    import numpy as np
+
+    # Fast path: Pillow (zero bpy.data.images lock overhead)
+    try:
+        from PIL import Image
+        from io import BytesIO
+
+        with Image.open(BytesIO(image_data)) as raw:
+            if raw.mode in ("I", "I;16", "I;16B", "I;16L", "I;16N"):
+                im = raw.point(lambda x: x * (1.0 / 256.0), "L").convert("RGBA")
+            else:
+                im = raw.convert("RGBA")
+            if im.size != (render_w, render_h):
+                im = im.resize((render_w, render_h), Image.Resampling.LANCZOS)
+            # Flip vertically for Blender bottom-to-top pixel order
+            arr = np.asarray(im, dtype=np.float32)[::-1].copy() / 255.0
+            arr[:, :, :3] = _srgb_to_linear_rgb(arr[:, :, :3])
+            if float(arr[:, :, 3].min()) < 0.999:
+                arr[:, :, :3] *= arr[:, :, 3:4]
+            return arr.ravel()
+    except Exception:
+        pass
+
+    # Fallback: bpy.data.images.load
+    temp_path = None
+    temp_image = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as file:
+            file.write(image_data)
+            temp_path = file.name
+
+        temp_image = bpy.data.images.load(temp_path, check_existing=False)
+        if tuple(temp_image.size) != (render_w, render_h):
+            temp_image.scale(render_w, render_h)
+
+        pixel_count = render_w * render_h
+        channels = max(1, int(temp_image.channels))
+        source = array('f', [0.0]) * (pixel_count * channels)
+        temp_image.pixels.foreach_get(source)
+
+        arr = np.frombuffer(source, dtype=np.float32).reshape((pixel_count, channels))
+        rgba = np.ones((pixel_count, 4), dtype=np.float32)
+        if channels >= 3:
+            rgba[:, :3] = _srgb_to_linear_rgb(arr[:, :3])
+            if channels >= 4:
+                rgba[:, 3] = np.clip(arr[:, 3], 0.0, 1.0)
+                if float(rgba[:, 3].min()) < 0.999:
+                    rgba[:, :3] *= rgba[:, 3:4]
+        else:
+            lin = _srgb_to_linear_rgb(arr[:, 0:1])
+            rgba[:, :3] = lin
+        return rgba.ravel()
+    finally:
+        if temp_image and temp_image.name in bpy.data.images:
+            bpy.data.images.remove(temp_image)
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
+def _create_ai_aura_context(image_path: str, render_w: int, render_h: int):
+    """Precompute ultra-lightweight ~220px base preview + phosphor-dot aura grid."""
+    try:
+        import numpy as np
+
+        scale = min(1.0, 220.0 / max(1, render_w, render_h))
+        sw = max(32, int(round(render_w * scale)))
+        sh = max(32, int(round(render_h * scale)))
+
+        if image_path and os.path.isfile(image_path):
+            with open(image_path, "rb") as f:
+                raw_bytes = f.read()
+            base_flat = _decode_image_bytes_to_linear_rgba(raw_bytes, sw, sh)
+            base_s = base_flat.reshape((sh, sw, 4)).copy()
+            base_s[:, :, :3] *= 0.48
+            base_s[:, :, 3] = 1.0
+        else:
+            base_s = np.zeros((sh, sw, 4), dtype=np.float32)
+            base_s[:, :, :3] = 0.015
+            base_s[:, :, 3] = 1.0
+
+        xs = np.linspace(0.0, 1.0, sw, dtype=np.float32)[None, :]
+        ys = np.linspace(0.0, 1.0, sh, dtype=np.float32)[:, None]
+
+        # Subtle glowing border aura (strongest near edges, soft in center)
+        edge_x = np.maximum(0.0, 1.0 - np.minimum(xs, 1.0 - xs) * 5.0)
+        edge_y = np.maximum(0.0, 1.0 - np.minimum(ys, 1.0 - ys) * 5.0)
+        edge_glow = np.clip(np.maximum(edge_x, edge_y) ** 1.8, 0.0, 1.0)
+
+        # RGB phosphor halftone dot-matrix pattern (chromatic dot aura)
+        gx = np.arange(sw, dtype=np.float32)[None, :] * 1.15
+        gy = np.arange(sh, dtype=np.float32)[:, None] * 1.15
+        dot_r = np.clip(0.5 + 0.5 * np.sin(gx) * np.sin(gy), 0.0, 1.0) ** 1.6
+        dot_g = np.clip(0.5 + 0.5 * np.sin(gx + 2.094) * np.sin(gy + 1.047), 0.0, 1.0) ** 1.6
+        dot_b = np.clip(0.5 + 0.5 * np.sin(gx + 4.188) * np.sin(gy + 2.094), 0.0, 1.0) ** 1.6
+
+        yi = np.linspace(0, sh - 1, render_h).astype(np.int32)
+        xi = np.linspace(0, sw - 1, render_w).astype(np.int32)
+
+        return {
+            "base_s": base_s,
+            "small_out": np.empty_like(base_s),
+            "xs": xs,
+            "ys": ys,
+            "edge_glow": edge_glow,
+            "dot_r": dot_r,
+            "dot_g": dot_g,
+            "dot_b": dot_b,
+            "yi": yi,
+            "xi": xi,
+        }
+    except Exception as exc:
+        print(f"[NANO BANANA] AI aura preview unavailable: {exc}")
+        return None
+
+
+def _render_ai_aura_frame(ctx: dict, t: float):
+    """Render one lightweight iridescent RGB phosphor-dot AI aura frame."""
+    import numpy as np
+
+    xs = ctx["xs"]
+    ys = ctx["ys"]
+
+    warp = 0.55 * np.sin(ys * 4.2 + t * 1.3) + 0.35 * np.cos(xs * 3.8 - t * 1.1)
+    band = 0.5 + 0.5 * np.sin((xs * 4.6 + ys * 3.2) - t * 2.3 + warp)
+    wave = (band ** 2.0) * 0.55 + ctx["edge_glow"] * (0.45 + 0.25 * math.sin(t * 2.6))
+    crest = (band ** 5.0) * 0.28
+
+    small_out = ctx["small_out"]
+    np.copyto(small_out, ctx["base_s"])
+    small_out[:, :, 0] += wave * (0.28 + 0.72 * ctx["dot_r"]) * (0.55 + 0.45 * np.sin(xs * 2.5 - t * 1.4)) * 0.48 + crest
+    small_out[:, :, 1] += wave * (0.24 + 0.76 * ctx["dot_g"]) * (0.50 + 0.45 * np.sin(ys * 2.8 + t * 1.6 + 1.2)) * 0.42 + crest * 0.62
+    small_out[:, :, 2] += wave * (0.28 + 0.72 * ctx["dot_b"]) * (0.55 + 0.45 * np.cos((xs - ys) * 2.4 + t * 1.5)) * 0.52 + crest * 0.08
+    np.clip(small_out[:, :, :3], 0.0, 1.0, out=small_out[:, :, :3])
+
+    full = np.take(np.take(small_out, ctx["yi"], axis=0), ctx["xi"], axis=1)
+    return full.ravel()
 
 
 def _normalize_video_aspect_ratio(value: str) -> str:
