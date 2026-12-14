@@ -455,7 +455,7 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
             try:
                 with open(depth_path, "rb") as f:
                     preview_bytes = f.read()
-                preview_linear = _decode_image_bytes_to_linear_rgba(preview_bytes, render_w, render_h)
+                preview_linear = _decode_image_bytes_to_linear_rgba(preview_bytes, render_w, render_h, scene=scene)
                 result.layers[0].passes["Combined"].rect.foreach_set(preview_linear)
                 self.update_result(result)
             except Exception as exc:
@@ -560,9 +560,9 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
             self.report({'ERROR'}, f"AI returned empty or invalid image ({len(image_data) if image_data else 0} bytes)")
             return
 
-        # --- Display AI result directly in F12 render buffer (sRGB -> Linear corrected!) ---
+        # --- Display AI result directly in F12 render buffer (exact OCIO inverse view transform!) ---
         self.update_stats("", "Finalizing AI result...")
-        self._write_image_to_render_buffer(image_data, render_w, render_h, existing_result=result)
+        self._write_image_to_render_buffer(image_data, render_w, render_h, existing_result=result, scene=scene)
 
         elapsed = time.time() - render_start
         self.update_progress(1.0)
@@ -573,11 +573,13 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
 
         threading_utils.execute_in_main_thread(_process_result_main_thread)
 
-    def _write_image_to_render_buffer(self, image_data: bytes, render_w: int, render_h: int, existing_result=None):
-        """Write encoded sRGB PNG bytes into Blender's linear F12 render buffer (no double-gamma washout)."""
+    def _write_image_to_render_buffer(
+        self, image_data: bytes, render_w: int, render_h: int, existing_result=None, scene=None
+    ):
+        """Write display-ready sRGB PNG bytes into Blender's linear F12 render buffer matching active Color Management."""
         result = existing_result if existing_result is not None else self.begin_result(0, 0, render_w, render_h)
         try:
-            rgba_linear = _decode_image_bytes_to_linear_rgba(image_data, render_w, render_h)
+            rgba_linear = _decode_image_bytes_to_linear_rgba(image_data, render_w, render_h, scene=scene)
             result.layers[0].passes["Combined"].rect.foreach_set(rgba_linear)
             self.end_result(result)
         except Exception as e:
@@ -588,16 +590,81 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 print(f"[NANO BANANA] Render buffer end fallback failed: {fallback_error}")
 
 
+_ocio_cache: dict = {"config": None, "processors": {}}
+
+
+def _get_ocio_inverse_processor(display: str, view: str, look: str):
+    """Build and cache Blender's exact inverse DisplayViewTransform CPU processor (AgX/Filmic/Standard + Look)."""
+    key = (display, view, look)
+    if key in _ocio_cache["processors"]:
+        return _ocio_cache["processors"][key]
+
+    import PyOpenColorIO as ocio
+
+    cfg = _ocio_cache["config"]
+    if cfg is None:
+        cfg_path = os.path.join(bpy.utils.resource_path("LOCAL"), "datafiles", "colormanagement", "config.ocio")
+        cfg = ocio.Config.CreateFromFile(cfg_path) if os.path.isfile(cfg_path) else ocio.GetCurrentConfig()
+        _ocio_cache["config"] = cfg
+
+    dvt = ocio.DisplayViewTransform(
+        src="scene_linear",
+        display=display,
+        view=view,
+        direction=ocio.TRANSFORM_DIR_INVERSE,
+    )
+    vp = ocio.LegacyViewingPipeline()
+    vp.setDisplayViewTransform(dvt)
+    if look:
+        vp.setLooksOverrideEnabled(True)
+        vp.setLooksOverride(look)
+
+    proc = vp.getProcessor(cfg, cfg.getCurrentContext()).getDefaultCPUProcessor()
+    _ocio_cache["processors"][key] = proc
+    return proc
+
+
 def _srgb_to_linear_rgb(rgb):
-    """Exact IEC 61966-2-1 sRGB -> scene-linear conversion (prevents double-gamma washout in Render Result)."""
+    """Exact IEC 61966-2-1 sRGB -> scene-linear conversion (fallback when OCIO is unavailable)."""
     import numpy as np
 
     c = np.clip(rgb, 0.0, 1.0)
     return np.where(c <= 0.04045, c / 12.92, np.power((c + 0.055) / 1.055, 2.4)).astype(np.float32, copy=False)
 
 
-def _decode_image_bytes_to_linear_rgba(image_data: bytes, render_w: int, render_h: int):
-    """Decode sRGB PNG/JPG bytes into a flat float32 linear premultiplied RGBA buffer for Blender Combined.rect."""
+def _display_srgb_to_scene_linear(rgb, scene=None):
+    """Invert Blender's active Display/View/Look/Exposure/Gamma so Render Result matches AI PNG 1:1."""
+    import numpy as np
+
+    c = np.ascontiguousarray(np.clip(rgb, 0.0, 1.0), dtype=np.float32)
+    if scene is not None:
+        try:
+            disp = str(scene.display_settings.display_device or "sRGB")
+            view = str(scene.view_settings.view_transform or "Standard")
+            raw_look = str(scene.view_settings.look or "")
+            look = "" if raw_look in ("", "None") else raw_look
+            exposure = float(getattr(scene.view_settings, "exposure", 0.0) or 0.0)
+            gamma = float(getattr(scene.view_settings, "gamma", 1.0) or 1.0)
+
+            work = np.power(c, gamma).astype(np.float32) if abs(gamma - 1.0) > 1e-4 else c.copy()
+            proc = _get_ocio_inverse_processor(disp, view, look)
+            orig_shape = work.shape
+            flat_rgb = np.ascontiguousarray(work.reshape((-1, 3)), dtype=np.float32)
+            proc.applyRGB(flat_rgb)
+            work = flat_rgb.reshape(orig_shape)
+
+            if abs(exposure) > 1e-4:
+                work *= float(2.0 ** (-exposure))
+            work = np.nan_to_num(work, nan=0.0, posinf=64.0, neginf=-2.0)
+            return np.clip(work, -2.0, 64.0).astype(np.float32, copy=False)
+        except Exception as exc:
+            print(f"[NANO BANANA] OCIO inverse transform fallback to sRGB: {exc}")
+
+    return _srgb_to_linear_rgb(c)
+
+
+def _decode_image_bytes_to_linear_rgba(image_data: bytes, render_w: int, render_h: int, scene=None):
+    """Decode sRGB PNG/JPG bytes into a flat float32 scene-linear premultiplied RGBA buffer for Blender Combined.rect."""
     from array import array
     import numpy as np
 
@@ -615,7 +682,7 @@ def _decode_image_bytes_to_linear_rgba(image_data: bytes, render_w: int, render_
                 im = im.resize((render_w, render_h), Image.Resampling.LANCZOS)
             # Flip vertically for Blender bottom-to-top pixel order
             arr = np.asarray(im, dtype=np.float32)[::-1].copy() / 255.0
-            arr[:, :, :3] = _srgb_to_linear_rgb(arr[:, :, :3])
+            arr[:, :, :3] = _display_srgb_to_scene_linear(arr[:, :, :3], scene=scene)
             if float(arr[:, :, 3].min()) < 0.999:
                 arr[:, :, :3] *= arr[:, :, 3:4]
             return arr.ravel()
@@ -642,14 +709,14 @@ def _decode_image_bytes_to_linear_rgba(image_data: bytes, render_w: int, render_
         arr = np.frombuffer(source, dtype=np.float32).reshape((pixel_count, channels))
         rgba = np.ones((pixel_count, 4), dtype=np.float32)
         if channels >= 3:
-            rgba[:, :3] = _srgb_to_linear_rgb(arr[:, :3])
+            rgba[:, :3] = _display_srgb_to_scene_linear(arr[:, :3], scene=scene)
             if channels >= 4:
                 rgba[:, 3] = np.clip(arr[:, 3], 0.0, 1.0)
                 if float(rgba[:, 3].min()) < 0.999:
                     rgba[:, :3] *= rgba[:, 3:4]
         else:
-            lin = _srgb_to_linear_rgb(arr[:, 0:1])
-            rgba[:, :3] = lin
+            grey_rgb = np.repeat(arr[:, 0:1], 3, axis=1)
+            rgba[:, :3] = _display_srgb_to_scene_linear(grey_rgb, scene=scene)
         return rgba.ravel()
     finally:
         if temp_image and temp_image.name in bpy.data.images:
@@ -1573,7 +1640,7 @@ class NanodeOmniRenderEngine(bpy.types.RenderEngine):
             if media_type != 'video':
                 with open(capture_path, "rb") as file:
                     image_data = file.read()
-                self._write_image_to_render_buffer(image_data, render_w, render_h)
+                self._write_image_to_render_buffer(image_data, render_w, render_h, scene=scene)
             else:
                 result = self.begin_result(0, 0, render_w, render_h)
                 self.end_result(result)
@@ -1592,8 +1659,8 @@ class NanodeOmniRenderEngine(bpy.types.RenderEngine):
             _cleanup_capture()
             _finish_omni_submission()
 
-    def _write_image_to_render_buffer(self, image_data: bytes, render_w: int, render_h: int):
-        return NanoBananaRenderEngine._write_image_to_render_buffer(self, image_data, render_w, render_h)
+    def _write_image_to_render_buffer(self, image_data: bytes, render_w: int, render_h: int, scene=None):
+        return NanoBananaRenderEngine._write_image_to_render_buffer(self, image_data, render_w, render_h, scene=scene)
 
 
 def _finalize_render_in_main_thread(image_data: bytes, prompt: str, scene, elapsed: float):

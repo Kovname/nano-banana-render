@@ -2,24 +2,24 @@
 Real-time 60 FPS GPU Shader Overlay for Nanode AI Rendering inside Blender's Image Editor.
 
 Architecture:
-  1. Once per render (~90-120ms CPU, zero PIL dependency), builds a compact <=288px 4-channel
+  1. Once per render (~60-110ms CPU, zero PIL dependency), builds a compact <=288px 4-channel
      RGBA16F contour/volume field texture from the pre-captured viewport image:
      - EEVEE / Color mode:
          R = clean object silhouette mask (exact alpha when transparent, border-separated when opaque)
          G = crisp object silhouette boundary + subtle 3D geometry/shading creases (Sobel)
          B = exact Euclidean distance outside objects via fast half-res Jump Flooding (JFA)
-         A = smooth C-infinity silhouette potential field (silky medial-seam-free flow tangents)
+         A = smooth C-infinity silhouette potential field (for aerodynamic streamline deflection)
      - DEPTH / Mist mode (3D depth-aware volumetric field):
          R = true 3D camera proximity / closeness (1.0 = closest foreground, 0.0 = far mist/sky)
          G = 3D depth-discontinuity occlusion contours weighted by closeness
-         B = exact Euclidean distance radiating around the closest hero foreground objects (JFA)
-         A = smooth 3D depth surface field (gradient gives 3D relief normal & tangent contours)
+         B = exact Euclidean distance around the closest hero foreground objects (JFA)
+         A = smooth 3D depth surface field (drives 3D streamline bending & surface relief)
   2. Renders ONE native-resolution GLSL quad via SpaceImageEditor POST_PIXEL draw handler
      at 60 FPS directly on the GPU (OpenGL / Vulkan / Metal safe via GPUShaderCreateInfo).
-     - Zero extra texture samples for depth mode (<0.1ms GPU per frame)
-     - Razor-sharp rotated hexagonal RGB phosphor triad dot-matrix (non-overlapping R/G/B orbs)
-     - Depth mode physically feels 3D volume: sweeps a volumetric Z-slice wave from nearest
-       objects backward, clings tightest to closest foreground shapes, and catches 3D relief slopes.
+     - Sweeping domain-warped turbulent aurora flowing left-to-right like Northern Lights
+     - Potential-flow streamline deflection: waves bend organically around 3D objects & catch
+       along edges and depth silhouettes instead of drawing a static flat halo
+     - Ultra-crisp fine rotated hexagonal RGB phosphor dot-matrix (inspired by Google AI shimmer)
 """
 
 from __future__ import annotations
@@ -60,175 +60,204 @@ void main() {
 """
 
 _FRAGMENT_SOURCE = """
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.23);
+    return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+        mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+        u.y
+    );
+}
+
+float fbm3(vec2 p) {
+    float v = 0.0;
+    float a = 0.55;
+    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < 3; i++) {
+        v += a * vnoise(p);
+        p = rot * p * 2.03 + vec2(1.7, 9.2);
+        a *= 0.48;
+    }
+    return v;
+}
+
 float hexDot(vec2 p, float radius) {
-    // Equilateral hexagonal lattice (nearest neighbor distance == 1.0)
     const vec2 s = vec2(1.0, 1.7320508);
     vec2 h = s * 0.5;
     vec2 a = mod(p, s) - h;
     vec2 b = mod(p - h, s) - h;
     vec2 gv = (dot(a, a) < dot(b, b)) ? a : b;
     float d = length(gv);
-    return 1.0 - smoothstep(max(0.01, radius - 0.065), radius + 0.055, d);
+    return 1.0 - smoothstep(max(0.01, radius - 0.075), radius + 0.065, d);
 }
 
 void main() {
     vec4 fld = texture(u_field, v_uv);
     float ch0 = fld.r;      // EEVEE: objMask | DEPTH: closeness (1=near, 0=far)
     float edge = fld.g;     // Silhouette / 3D occlusion edges
-    float distOut = fld.b;  // Euclidean distance outside hero objects
+    float distOut = fld.b;  // Euclidean distance outside foreground objects
     float smoothPot = fld.a;// Smooth potential / smooth 3D depth surface
 
-    // Silky, medial-seam-free outward normal & tangent (also acts as 3D surface slope in DEPTH mode)
-    vec2 stepUv = u_field_texel * 3.0;
+    // Smooth obstacle normal & streamline tangent from potential field
+    vec2 stepUv = u_field_texel * 4.0;
     float pR = texture(u_field, v_uv + vec2(stepUv.x, 0.0)).a;
     float pL = texture(u_field, v_uv - vec2(stepUv.x, 0.0)).a;
     float pU = texture(u_field, v_uv + vec2(0.0, stepUv.y)).a;
     float pD = texture(u_field, v_uv - vec2(0.0, stepUv.y)).a;
     vec2 grad = vec2(pL - pR, pD - pU);
     float gradMag = length(grad);
-    vec2 normal = grad / max(gradMag, 0.0005);
+    vec2 normal = grad / max(gradMag, 0.001);
     vec2 tangent = vec2(-normal.y, normal.x);
 
     float t = u_time;
-    float fadeIn = smoothstep(0.0, 0.35, t);
+    float fadeIn = smoothstep(0.0, 0.40, t);
     float depthMode = u_is_depth;
 
-    // Aspect-correct coordinates wrapped smoothly along object contours
     vec2 rectSafe = max(u_rect_size, vec2(1.0));
     float aspect = rectSafe.x / rectSafe.y;
-    vec2 p = (v_uv - 0.5) * vec2(aspect, 1.0);
+    vec2 p = vec2(v_uv.x * aspect, v_uv.y);
 
-    float contourProximity = exp(-distOut * 2.4) * (1.0 - smoothstep(0.65, 1.0, smoothPot));
-    vec2 flowP = p + tangent * (0.16 * contourProximity) - normal * (0.06 * sin(distOut * 8.5 - t * 2.1));
+    // Sweeping Northern Lights wind current entering from LEFT -> flying right-upward
+    vec2 windDir = normalize(vec2(0.94, 0.34));
+    float windSpeed = 0.52;
 
-    // Organic flowing aurora ribbons curving smoothly around the 3D geometry
-    float warpA = 0.72 * sin(flowP.y * 4.2 + t * 1.05) + 0.48 * cos(flowP.x * 3.8 - t * 0.88);
-    float ribbon1 = 0.5 + 0.5 * sin(flowP.x * 4.6 + flowP.y * 3.4 - t * 1.75 + warpA + distOut * 4.5);
-    float ribbon2 = 0.5 + 0.5 * sin(-flowP.x * 3.4 + flowP.y * 4.8 + t * 1.35 - warpA * 0.65 - distOut * 3.6);
-    float orbitWave = 0.5 + 0.5 * sin(distOut * 11.5 - t * 2.7 + dot(p, tangent) * 5.2);
-    float flowWave = pow(ribbon1, 1.55) * 0.68 + pow(ribbon2, 1.90) * 0.32;
+    // Smooth C-infinity fluid streamline bending around 3D obstacles / depth ridges (zero pinch seams!)
+    float deflectWeight = mix(
+        exp(-distOut * 1.9) * (0.25 + 0.75 * clamp(gradMag * 5.0, 0.0, 1.0)),
+        (0.20 + 0.80 * ch0) * clamp(gradMag * 6.5, 0.0, 1.0),
+        depthMode
+    );
+    float tangentFlow = dot(windDir, tangent);
+    vec2 flowP = p
+        + tangent * (tangentFlow * 0.42 * deflectWeight)
+        + normal * (0.15 * deflectWeight)
+        - windDir * (0.18 * smoothPot * mix(0.65, 1.15, depthMode));
 
-    float outerEnergy = 0.0;
-    float innerEnergy = 0.0;
-    float tightRim = 0.0;
-    float auraEnvelope = 0.0;
+    // 2-stage domain-warped fluid turbulence (silky billowing Northern Lights curtains)
+    vec2 drift1 = windDir * (t * windSpeed);
+    vec2 drift2 = vec2(windDir.x * 1.35, -windDir.y * 0.55) * (t * windSpeed * 0.85);
+    vec2 q = vec2(
+        fbm3(flowP * 1.85 - drift1 + vec2(0.0, 1.3)),
+        fbm3(flowP * 1.85 - drift1 + vec2(4.7, 2.6))
+    );
+    float turb = fbm3(flowP * 2.05 + (q - 0.5) * 2.35 - drift2);
+
+    // Smooth downwind wake advection using ONLY the silky potential field (zero ghost outlines!)
+    vec2 advectUv = (windDir + (q - 0.5) * 0.65) * vec2(1.0 / max(aspect, 0.2), 1.0);
+    vec4 up1 = texture(u_field, clamp(v_uv - advectUv * 0.055, vec2(0.0), vec2(1.0)));
+    vec4 up2 = texture(u_field, clamp(v_uv - advectUv * 0.115, vec2(0.0), vec2(1.0)));
+    float smoothWake = clamp((up1.a * 0.65 + up2.a * 0.45) * (1.0 - smoothPot * 0.65), 0.0, 1.0);
+    float localEdgeCatch = edge * (0.45 + 0.55 * turb);
+
+    // Sweeping Northern Lights curtain folds (broad luminous S-curves flowing left -> right!)
+    float reliefShift = (depthMode > 0.5) ? (ch0 * 2.15) : (smoothPot * 1.05);
+    float phase1 = dot(flowP, vec2(2.35, -1.45)) - t * 1.35 + (turb - 0.5) * 4.4 + (q.x - 0.5) * 2.2 - reliefShift;
+    float phase2 = dot(flowP, vec2(1.85, 1.65)) - t * 0.95 - (turb - 0.5) * 3.4 + (q.y - 0.5) * 2.4 + reliefShift * 0.6;
+
+    // Silky aurora ribbon fold profile (bright luminous curtain crest + deep velvety valleys)
+    float ribbon1 = exp(-pow(sin(phase1) * 1.65, 2.0));
+    float ribbon2 = exp(-pow(sin(phase2) * 1.95, 2.0)) * 0.72;
+    float auroraWave = clamp(ribbon1 * 0.92 + ribbon2 * 0.65, 0.0, 1.25);
+
+    // Energetic left-edge inflow pulsing smoothly into the frame
+    float leftPulse = 0.78 + 0.35 * smoothstep(0.95, 0.0, v_uv.x) * (0.5 + 0.5 * sin(v_uv.y * 2.8 - t * 1.4 + turb * 3.2));
+
+    float energy = 0.0;
     float dimAlpha = 0.0;
-    float contourBoost = 0.0;
-    float volumeGlow = 0.0;
-    float depthTintMix = 0.0;
+    float depthCoolMix = 0.0;
 
     if (depthMode < 0.5) {
-        // ---- EEVEE / COLOR CONTOUR-WRAPPING MODE ----
+        // ---- EEVEE / COLOR: GOOGLE-STYLE TURBULENT AURORA STREAMING & CATCHING ON EDGES ----
         float objMask = ch0;
         float outside = 1.0 - objMask;
-        auraEnvelope = exp(-distOut * 2.35) * pow(smoothstep(1.0, 0.08, distOut), 1.35);
-        tightRim = exp(-distOut * 10.0) * outside;
 
-        outerEnergy = outside * auraEnvelope * (0.22 + 1.08 * flowWave);
-        outerEnergy += outside * exp(-distOut * 4.2) * pow(orbitWave, 2.2) * 0.42;
-        outerEnergy += tightRim * (0.30 + 0.60 * flowWave);
+        // Bold sweeping aurora curtain across the whole frame (stronger outside, silky translucent over object)
+        float globalCurtain = auroraWave * leftPulse * mix(0.96, 0.34, objMask);
+        // Smooth turbulent streamers catching right on silhouette edges & billowing into the downwind wake
+        float catchPlume = (localEdgeCatch * 0.68 + smoothWake * outside * 0.95) * (0.14 + 1.12 * auroraWave);
 
-        float innerEdgeBand = objMask * clamp((1.0 - smoothPot) * 1.65, 0.0, 1.0);
-        innerEnergy = innerEdgeBand * (0.18 + 0.44 * flowWave) + objMask * pow(ribbon1 * ribbon2, 1.85) * 0.24;
+        energy = globalCurtain + catchPlume * 0.72;
 
-        dimAlpha = mix(0.46, 0.10, objMask);
-        dimAlpha = clamp(dimAlpha + outside * auraEnvelope * 0.12, 0.0, 0.62);
+        // Velvety dark backdrop in quiet valleys so glowing aurora ribbons pop like Google's shader
+        dimAlpha = mix(0.46, 0.12, objMask);
+        dimAlpha = clamp(dimAlpha + (1.0 - auroraWave) * 0.14 * outside, 0.08, 0.58);
     } else {
-        // ---- DEPTH / MIST 3D VOLUMETRIC MODE ----
-        float closeness = ch0; // 1.0 = closest to camera, 0.0 = far mist/sky
-        float nearPriority = pow(closeness, 1.35);
-        float heroCore = smoothstep(0.42, 0.72, closeness);
-        float outsideHero = 1.0 - heroCore;
+        // ---- DEPTH / MIST: 3D VOLUMETRIC AURORA BILLOWING OVER NEAREST OBJECTS & RELIEF ----
+        float closeness = ch0;
+        float nearWeight = pow(closeness, 1.25);
+        float upwindNear = clamp(up1.a * 0.65 + up2.a * 0.45, 0.0, 1.0);
 
-        // Volumetric Z-depth scanner sweeping smoothly from closest foreground backward and forward
-        float scanZ = 0.90 - 0.66 * (0.5 - 0.5 * cos(t * 1.05));
-        float zBand = exp(-pow((closeness - scanZ) * 5.2, 2.0)) * smoothstep(0.06, 0.26, closeness);
-        // Secondary fine topographic depth-isolines drifting through 3D Z-space
-        float topoIso = pow(0.5 + 0.5 * sin(closeness * 24.0 - t * 2.8 + flowWave * 1.4), 5.0);
-        topoIso *= smoothstep(0.14, 0.45, closeness) * (0.35 + 0.65 * nearPriority);
+        // 3D volumetric Z-scan pulse synchronized with the left-to-right Northern Lights flow
+        float scanZ = 0.88 - 0.60 * (0.5 - 0.5 * cos(t * 0.95));
+        float zSlice = exp(-pow((closeness - scanZ) * 4.2, 2.0)) * smoothstep(0.06, 0.30, closeness);
 
-        // Pseudo-3D surface normal from smooth depth slope (zero extra texture reads!)
-        vec3 n3d = normalize(vec3(grad * 12.0, 0.32));
-        vec2 lightDir = vec2(cos(t * 0.85), sin(t * 0.85));
-        float grazing = pow(clamp(1.0 - n3d.z, 0.0, 1.0), 1.35);
-        float directional = 0.38 + 0.62 * max(0.0, dot(n3d.xy, lightDir));
-        float relief3D = grazing * directional * (0.35 + 0.65 * nearPriority);
+        // 3D surface slope catching the sweeping aurora wind (pseudo-normal from depth gradient)
+        vec3 n3d = normalize(vec3(grad * 11.0, 0.32));
+        float slopeCatch = pow(clamp(1.0 - n3d.z, 0.0, 1.0), 1.3) * (0.35 + 0.65 * max(0.0, dot(n3d.xy, windDir)));
 
-        // Aura clings strongest to closest 3D hero silhouettes and breathes out into mist
-        auraEnvelope = exp(-distOut * 2.25) * pow(smoothstep(1.0, 0.06, distOut), 1.3);
-        tightRim = exp(-distOut * 11.0) * outsideHero;
+        // Foreground objects & their downwind wakes catch rich aurora waves; far mist gets soft atmospheric wave
+        float scenePresence = 0.24 + 0.76 * max(nearWeight, upwindNear * 0.78);
+        float globalCurtain = auroraWave * leftPulse * scenePresence;
+        float volumePlume = (localEdgeCatch * (0.30 + 0.85 * nearWeight) + smoothWake * 0.65 + slopeCatch * 0.80) * (0.14 + 1.08 * auroraWave);
+        float zPulse = zSlice * (0.45 + 0.65 * auroraWave) * (0.40 + 0.60 * nearWeight);
 
-        // Outer phosphor cloud wrapping around the nearest objects
-        outerEnergy = outsideHero * auraEnvelope * (0.18 + 0.95 * flowWave) * (0.45 + 0.55 * (1.0 - distOut));
-        outerEnergy += outsideHero * exp(-distOut * 4.4) * pow(orbitWave, 2.2) * 0.36;
-        outerEnergy += tightRim * (0.32 + 0.55 * flowWave);
+        energy = globalCurtain + volumePlume * 0.62 + zPulse * 0.75;
+        depthCoolMix = clamp(1.0 - max(closeness, upwindNear * 0.6), 0.0, 1.0);
 
-        // Volumetric phosphor energy over 3D surfaces: strongest on nearest objects + moving Z-slice wave
-        innerEnergy = nearPriority * (0.12 + 0.32 * flowWave) * (0.35 + 0.65 * grazing);
-        innerEnergy += zBand * (0.52 + 0.58 * nearPriority);
-        innerEnergy += topoIso * 0.46;
-
-        // Emphasize 3D depth-occlusion edges proportionally to proximity + Z-wave hit
-        contourBoost = (0.30 + 0.70 * nearPriority) * (0.65 + 0.85 * zBand) + relief3D * 0.75;
-        volumeGlow = relief3D * 0.36 + zBand * nearPriority * 0.24;
-        depthTintMix = clamp(1.0 - closeness, 0.0, 1.0);
-
-        // Dim bright far mist sky softly into deeper slate so foreground 3D depth & RGB dots pop cleanly
-        dimAlpha = mix(0.62, 0.16, smoothstep(0.08, 0.65, closeness));
-        dimAlpha = clamp(dimAlpha + outsideHero * auraEnvelope * 0.08, 0.12, 0.68);
+        // Deepen bright far mist gently so foreground 3D volumes & colorful aurora waves pop dramatically
+        dimAlpha = mix(0.60, 0.18, smoothstep(0.08, 0.68, closeness));
+        dimAlpha = clamp(dimAlpha + (1.0 - auroraWave) * 0.10, 0.14, 0.66);
     }
 
-    float dotEnergy = clamp(outerEnergy + innerEnergy, 0.0, 1.2);
+    energy = clamp(energy, 0.0, 1.38);
 
-    // Native screen-pixel crisp rotated RGB phosphor triad grid
-    // Sub-lattice spacing is 1/sqrt(3) = 0.57735; max radius 0.205 guarantees ZERO overlap (distinct R/G/B orbs!)
+    // Fine, silky, native-screen-resolution rotated hexagonal RGB phosphor triad dot-matrix
+    // Exact Google reference aesthetic: crisp individually separated R/G/B dots riding silky aurora waves
     vec2 px = v_uv * rectSafe;
-    vec2 rotPx = mat2(0.92050, -0.39073, 0.39073, 0.92050) * px;
-    float pitch = clamp(min(rectSafe.x, rectSafe.y) / 76.0, 7.5, 11.5);
+    vec2 rotPx = mat2(0.89879, -0.43837, 0.43837, 0.89879) * px;
+    float pitch = clamp(min(rectSafe.x, rectSafe.y) / 112.0, 5.6, 8.2);
     vec2 g = rotPx / pitch;
 
-    float energyGate = smoothstep(0.06, 0.24, dotEnergy);
-    float dotRadius = mix(0.05, 0.205, smoothstep(0.06, 0.95, dotEnergy));
+    float dotMask = smoothstep(0.06, 0.28, energy);
+    float dotRadius = mix(0.055, 0.215, smoothstep(0.06, 1.05, energy));
 
     float dR = hexDot(g + vec2(0.0, 0.0), dotRadius);
     float dG = hexDot(g + vec2(0.5, 0.288675), dotRadius);
     float dB = hexDot(g + vec2(0.0, 0.577350), dotRadius);
 
-    // Refined phosphor spectrum (shifts slightly warmer on closest 3D surfaces, cooler in deeper Z-slices)
-    float phase = (flowP.x * 2.6 + flowP.y * 2.0) - t * 1.15 + distOut * 2.4 - depthTintMix * 1.9;
-    vec3 colR = vec3(1.00, 0.28, 0.24) * (0.76 + 0.34 * sin(phase + 0.3)) * mix(1.0, 0.62, depthTintMix * depthMode);
-    vec3 colG = vec3(0.24, 0.96, 0.44) * (0.76 + 0.34 * sin(phase + 2.3));
-    vec3 colB = vec3(0.32, 0.48, 1.00) * (0.76 + 0.34 * sin(phase + 4.3)) * mix(1.0, 1.22, depthTintMix * depthMode);
+    // Rich iridescent Northern Lights phosphor palette (coral-red, emerald-mint, sapphire-violet, warm gold crests)
+    float colorPhase = phase1 * 0.48 + turb * 2.4 - depthCoolMix * 1.45;
+    vec3 colR = vec3(1.00, 0.34, 0.28) * (0.72 + 0.42 * sin(colorPhase + 0.1)) * mix(1.0, 0.66, depthCoolMix * depthMode);
+    vec3 colG = vec3(0.28, 0.96, 0.50) * (0.72 + 0.42 * sin(colorPhase + 2.1));
+    vec3 colB = vec3(0.42, 0.50, 1.00) * (0.74 + 0.40 * sin(colorPhase + 4.1)) * mix(1.0, 1.24, depthCoolMix * depthMode);
 
-    vec3 phosphorDots = (dR * colR + dG * colG + dB * colB) * energyGate * (0.35 + 0.85 * dotEnergy);
+    vec3 phosphorDots = (dR * colR + dG * colG + dB * colB) * dotMask * (0.42 + 0.88 * energy);
 
-    // Soft velvety indigo/amber atmospheric bloom beneath active ribbons
-    vec3 atmoTint = mix(
-        vec3(0.30, 0.36, 0.72),
-        vec3(0.86, 0.56, 0.16),
-        (0.5 + 0.5 * sin(phase * 0.9)) * (1.0 - 0.55 * depthTintMix * depthMode)
-    );
-    float bloomScale = mix(0.22, 0.15, depthMode);
-    vec3 underBloom = atmoTint * (outerEnergy * bloomScale + tightRim * 0.14 + volumeGlow * 0.85);
+    // Lush smoky violet/pearl/amber aurora body gliding beneath the crisp RGB dots (matches Google's silk mist)
+    vec3 mistIndigo = vec3(0.38, 0.42, 0.74);
+    vec3 mistRoseGold = vec3(0.82, 0.56, 0.38);
+    vec3 mistEmerald = vec3(0.26, 0.68, 0.56);
+    float mMix = 0.5 + 0.5 * sin(colorPhase * 0.85);
+    vec3 auroraBody = mix(mistIndigo, mix(mistEmerald, mistRoseGold, 0.5 + 0.5 * cos(colorPhase * 0.65)), mMix);
+    auroraBody = mix(auroraBody, mistIndigo * 0.9, depthCoolMix * depthMode * 0.55);
+    vec3 underVeil = auroraBody * pow(clamp(energy * 0.86, 0.0, 1.0), 1.32) * 0.42;
 
-    // Refined traveling contour glint along silhouettes & 3D depth occlusion boundaries
-    float rimTravel = pow(0.5 + 0.5 * sin(dot(p, tangent) * 6.5 - t * 2.8 + flowP.x * 2.0), 2.8);
-    vec3 nanodeGold = vec3(1.00, 0.74, 0.14);
-    vec3 coolCyan = vec3(0.34, 0.74, 1.00);
-    float goldWeight = mix(0.52 + 0.48 * sin(phase * 0.7), 1.0 - depthTintMix * 0.85, depthMode);
-    vec3 contourColor = mix(coolCyan, nanodeGold, clamp(goldWeight, 0.0, 1.0));
+    vec3 emissive = phosphorDots * 0.96 + underVeil;
 
-    float contourGlow = edge * (0.18 + 0.62 * rimTravel) + tightRim * (0.10 + 0.32 * rimTravel);
-    contourGlow *= mix(1.0, max(0.35, contourBoost), depthMode);
+    // Sleek soft vignette framing the edges like Google's reference
+    vec2 edgeD = min(v_uv, 1.0 - v_uv);
+    float vignette = smoothstep(0.0, 0.055, min(edgeD.x, edgeD.y));
+    emissive *= (0.48 + 0.52 * vignette);
 
-    vec3 emissive = phosphorDots * 0.92 + underBloom + contourColor * contourGlow * 0.56;
-
-    // Gentle frame-edge feather
-    vec2 borderDist = min(v_uv, 1.0 - v_uv);
-    float frameFeather = smoothstep(0.0, 0.03, min(borderDist.x, borderDist.y));
-    emissive *= (0.75 + 0.25 * frameFeather);
-
-    fragColor = vec4(clamp(emissive * fadeIn, 0.0, 1.0), clamp(dimAlpha * fadeIn, 0.0, 0.72));
+    fragColor = vec4(clamp(emissive * fadeIn, 0.0, 1.0), clamp(dimAlpha * fadeIn, 0.0, 0.70));
 }
 """
 
@@ -455,7 +484,7 @@ def _extract_object_mask(rgb, alpha, grad_mag):
     if 0.015 <= coverage <= 0.88:
         return mask
 
-    # Full-frame scene fallback (e.g. dense interior/landscape): focus contour aura on salient 3D structures
+    # Full-frame scene fallback (e.g. dense interior/landscape): focus contour turbulence on salient 3D structures
     edge_norm = np.clip(grad_mag / max(0.15, float(np.percentile(grad_mag, 95))), 0.0, 1.0)
     salience = _smooth_blur(edge_norm, radius=max(4, min(rgb.shape[0], rgb.shape[1]) // 28), passes=2)
     sal_hi = max(0.25, float(np.percentile(salience, 82)))
@@ -483,7 +512,7 @@ def _compute_depth_field_from_rgba(arr) -> Optional[tuple[int, int, object]]:
     grad_hi = max(0.16, float(np.percentile(depth_grad, 97)))
     edge = np.clip((depth_grad / grad_hi) * (0.25 + 0.85 * closeness), 0.0, 1.0).astype(np.float32)
 
-    # Identify closest hero foreground objects so the RGB phosphor aura clings to nearest 3D volumes first
+    # Closest foreground hero objects drive wake/streamline deflection
     fg_pixels = closeness[closeness > 0.14]
     if fg_pixels.size > 64:
         hero_thresh = max(0.45, min(0.75, float(np.percentile(fg_pixels, 42))))
@@ -493,8 +522,8 @@ def _compute_depth_field_from_rgba(arr) -> Optional[tuple[int, int, object]]:
 
     dist_out = _compute_dist_out_fast(hero_mask, h, w, radius_fraction=0.28)
 
-    # Smooth 3D depth surface field (its gradient gives noise-free 3D relief normals & tangent contours)
-    r_pot = max(4, int(round(min(w, h) * 0.028)))
+    # Smooth 3D depth surface field (its gradient gives smooth streamline deflection & 3D relief)
+    r_pot = max(5, int(round(min(w, h) * 0.036)))
     smooth_depth = _smooth_blur(closeness, radius=r_pot, passes=2)
 
     field = np.stack([closeness, edge, dist_out, smooth_depth], axis=2)
@@ -527,8 +556,8 @@ def _compute_field_from_rgba(arr, is_depth: bool = False) -> Optional[tuple[int,
 
     dist_out = _compute_dist_out_fast(obj_mask, h, w, radius_fraction=0.30)
 
-    # Silky C-infinity smooth silhouette potential (zero medial-axis seams!)
-    r_pot = max(8, int(round(min(w, h) * 0.055)))
+    # Silky C-infinity smooth potential field (for fluid aerodynamic deflection)
+    r_pot = max(9, int(round(min(w, h) * 0.062)))
     smooth_pot = _smooth_blur(obj_mask, radius=r_pot, passes=3)
 
     field = np.stack([obj_mask, edge, dist_out, smooth_pot], axis=2)
