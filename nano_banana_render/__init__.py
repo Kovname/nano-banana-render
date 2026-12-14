@@ -141,6 +141,12 @@ class NanoBananaPreferences(AddonPreferences):
         default=True,
     )
 
+    enable_render_animation: BoolProperty(
+        name="Render Preview Animation (60 FPS GPU)",
+        description="Show the real-time contour & depth-aware GPU aura overlay over Render Result while AI generates. Disable for minimal GPU load or a static preview.",
+        default=True,
+    )
+
     hwid: StringProperty(
         name="Hardware ID",
         default="",
@@ -192,6 +198,10 @@ class NanoBananaPreferences(AddonPreferences):
         else:
             advanced_box.label(text="Optional: use your own Google key without Nanode credits.", icon='INFO')
             advanced_box.prop(self, "beta_token", text="Google API Key")
+
+        ui_box = layout.box()
+        ui_box.label(text="Interface & Performance:", icon='SHADERFX')
+        ui_box.prop(self, "enable_render_animation")
 
         privacy_box = layout.box()
         privacy_box.label(text="Privacy & Data Collection:", icon='LOCKED')

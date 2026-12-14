@@ -2,17 +2,24 @@
 Real-time 60 FPS GPU Shader Overlay for Nanode AI Rendering inside Blender's Image Editor.
 
 Architecture:
-  1. Once per render (~25ms CPU, zero PIL dependency), builds a compact <=288px 4-channel
-     RGBA16F contour field texture from the pre-captured viewport image:
-       R = clean object silhouette mask (exact alpha when transparent, border-separated when opaque)
-       G = crisp object silhouette boundary + subtle 3D geometry/shading creases (Sobel)
-       B = exact Euclidean distance outside objects via fast half-res Jump Flooding (JFA)
-       A = smooth C-infinity silhouette potential field (gives silky medial-seam-free flow tangents)
-  2. Renders a native-resolution GLSL fragment shader via SpaceImageEditor POST_PIXEL draw handler
+  1. Once per render (~90-120ms CPU, zero PIL dependency), builds a compact <=288px 4-channel
+     RGBA16F contour/volume field texture from the pre-captured viewport image:
+     - EEVEE / Color mode:
+         R = clean object silhouette mask (exact alpha when transparent, border-separated when opaque)
+         G = crisp object silhouette boundary + subtle 3D geometry/shading creases (Sobel)
+         B = exact Euclidean distance outside objects via fast half-res Jump Flooding (JFA)
+         A = smooth C-infinity silhouette potential field (silky medial-seam-free flow tangents)
+     - DEPTH / Mist mode (3D depth-aware volumetric field):
+         R = true 3D camera proximity / closeness (1.0 = closest foreground, 0.0 = far mist/sky)
+         G = 3D depth-discontinuity occlusion contours weighted by closeness
+         B = exact Euclidean distance radiating around the closest hero foreground objects (JFA)
+         A = smooth 3D depth surface field (gradient gives 3D relief normal & tangent contours)
+  2. Renders ONE native-resolution GLSL quad via SpaceImageEditor POST_PIXEL draw handler
      at 60 FPS directly on the GPU (OpenGL / Vulkan / Metal safe via GPUShaderCreateInfo).
-     - Razor-sharp rotated hexagonal RGB phosphor triad dot-matrix (non-overlapping R/G/B dots)
-     - Organic iridescent aura ribbons that physically wrap and orbit around 3D object silhouettes
-     - Refined traveling rim-light tracing object contours without washing out the 3D render
+     - Zero extra texture samples for depth mode (<0.1ms GPU per frame)
+     - Razor-sharp rotated hexagonal RGB phosphor triad dot-matrix (non-overlapping R/G/B orbs)
+     - Depth mode physically feels 3D volume: sweeps a volumetric Z-slice wave from nearest
+       objects backward, clings tightest to closest foreground shapes, and catches 3D relief slopes.
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ _IMAGE_EDITOR = "IMAGE_EDITOR"
 
 _state: dict = {
     "active": False,
+    "is_depth": False,
     "start_time": 0.0,
     "pending_field": None,   # (w, h, contiguous_float32_1d) waiting for GPU upload
     "texture": None,         # gpu.types.GPUTexture
@@ -65,18 +73,17 @@ float hexDot(vec2 p, float radius) {
 
 void main() {
     vec4 fld = texture(u_field, v_uv);
-    float objMask = fld.r;
-    float edge = fld.g;
-    float distOut = fld.b;
-    float smoothPot = fld.a;
+    float ch0 = fld.r;      // EEVEE: objMask | DEPTH: closeness (1=near, 0=far)
+    float edge = fld.g;     // Silhouette / 3D occlusion edges
+    float distOut = fld.b;  // Euclidean distance outside hero objects
+    float smoothPot = fld.a;// Smooth potential / smooth 3D depth surface
 
-    // Silky, medial-seam-free outward normal & tangent from smooth potential field
+    // Silky, medial-seam-free outward normal & tangent (also acts as 3D surface slope in DEPTH mode)
     vec2 stepUv = u_field_texel * 3.0;
     float pR = texture(u_field, v_uv + vec2(stepUv.x, 0.0)).a;
     float pL = texture(u_field, v_uv - vec2(stepUv.x, 0.0)).a;
     float pU = texture(u_field, v_uv + vec2(0.0, stepUv.y)).a;
     float pD = texture(u_field, v_uv - vec2(0.0, stepUv.y)).a;
-    // Negative gradient of potential points smoothly OUTWARD from the object
     vec2 grad = vec2(pL - pR, pD - pU);
     float gradMag = length(grad);
     vec2 normal = grad / max(gradMag, 0.0005);
@@ -84,6 +91,7 @@ void main() {
 
     float t = u_time;
     float fadeIn = smoothstep(0.0, 0.35, t);
+    float depthMode = u_is_depth;
 
     // Aspect-correct coordinates wrapped smoothly along object contours
     vec2 rectSafe = max(u_rect_size, vec2(1.0));
@@ -98,24 +106,79 @@ void main() {
     float ribbon1 = 0.5 + 0.5 * sin(flowP.x * 4.6 + flowP.y * 3.4 - t * 1.75 + warpA + distOut * 4.5);
     float ribbon2 = 0.5 + 0.5 * sin(-flowP.x * 3.4 + flowP.y * 4.8 + t * 1.35 - warpA * 0.65 - distOut * 3.6);
     float orbitWave = 0.5 + 0.5 * sin(distOut * 11.5 - t * 2.7 + dot(p, tangent) * 5.2);
-
-    // Sweeping dark/bright curtain contrast (inspired by CRT phosphor wave aesthetic)
     float flowWave = pow(ribbon1, 1.55) * 0.68 + pow(ribbon2, 1.90) * 0.32;
 
-    // Outer aura hugs the object silhouette, bridges gaps between pieces, and fades like velvet mist
-    float outside = 1.0 - objMask;
-    float auraEnvelope = exp(-distOut * 2.35) * pow(smoothstep(1.0, 0.08, distOut), 1.35);
-    float tightRim = exp(-distOut * 10.0) * outside;
+    float outerEnergy = 0.0;
+    float innerEnergy = 0.0;
+    float tightRim = 0.0;
+    float auraEnvelope = 0.0;
+    float dimAlpha = 0.0;
+    float contourBoost = 0.0;
+    float volumeGlow = 0.0;
+    float depthTintMix = 0.0;
 
-    float outerEnergy = outside * auraEnvelope * (0.22 + 1.08 * flowWave);
-    outerEnergy += outside * exp(-distOut * 4.2) * pow(orbitWave, 2.2) * 0.42;
-    outerEnergy += tightRim * (0.30 + 0.60 * flowWave);
+    if (depthMode < 0.5) {
+        // ---- EEVEE / COLOR CONTOUR-WRAPPING MODE ----
+        float objMask = ch0;
+        float outside = 1.0 - objMask;
+        auraEnvelope = exp(-distOut * 2.35) * pow(smoothstep(1.0, 0.08, distOut), 1.35);
+        tightRim = exp(-distOut * 10.0) * outside;
 
-    // Delicate contour-hugging sheen flowing over the 3D object edges & surfaces
-    float innerEdgeBand = objMask * clamp((1.0 - smoothPot) * 1.65, 0.0, 1.0);
-    float innerEnergy = innerEdgeBand * (0.18 + 0.44 * flowWave) + objMask * pow(ribbon1 * ribbon2, 1.85) * 0.24;
+        outerEnergy = outside * auraEnvelope * (0.22 + 1.08 * flowWave);
+        outerEnergy += outside * exp(-distOut * 4.2) * pow(orbitWave, 2.2) * 0.42;
+        outerEnergy += tightRim * (0.30 + 0.60 * flowWave);
 
-    float dotEnergy = clamp(outerEnergy + innerEnergy, 0.0, 1.15);
+        float innerEdgeBand = objMask * clamp((1.0 - smoothPot) * 1.65, 0.0, 1.0);
+        innerEnergy = innerEdgeBand * (0.18 + 0.44 * flowWave) + objMask * pow(ribbon1 * ribbon2, 1.85) * 0.24;
+
+        dimAlpha = mix(0.46, 0.10, objMask);
+        dimAlpha = clamp(dimAlpha + outside * auraEnvelope * 0.12, 0.0, 0.62);
+    } else {
+        // ---- DEPTH / MIST 3D VOLUMETRIC MODE ----
+        float closeness = ch0; // 1.0 = closest to camera, 0.0 = far mist/sky
+        float nearPriority = pow(closeness, 1.35);
+        float heroCore = smoothstep(0.42, 0.72, closeness);
+        float outsideHero = 1.0 - heroCore;
+
+        // Volumetric Z-depth scanner sweeping smoothly from closest foreground backward and forward
+        float scanZ = 0.90 - 0.66 * (0.5 - 0.5 * cos(t * 1.05));
+        float zBand = exp(-pow((closeness - scanZ) * 5.2, 2.0)) * smoothstep(0.06, 0.26, closeness);
+        // Secondary fine topographic depth-isolines drifting through 3D Z-space
+        float topoIso = pow(0.5 + 0.5 * sin(closeness * 24.0 - t * 2.8 + flowWave * 1.4), 5.0);
+        topoIso *= smoothstep(0.14, 0.45, closeness) * (0.35 + 0.65 * nearPriority);
+
+        // Pseudo-3D surface normal from smooth depth slope (zero extra texture reads!)
+        vec3 n3d = normalize(vec3(grad * 12.0, 0.32));
+        vec2 lightDir = vec2(cos(t * 0.85), sin(t * 0.85));
+        float grazing = pow(clamp(1.0 - n3d.z, 0.0, 1.0), 1.35);
+        float directional = 0.38 + 0.62 * max(0.0, dot(n3d.xy, lightDir));
+        float relief3D = grazing * directional * (0.35 + 0.65 * nearPriority);
+
+        // Aura clings strongest to closest 3D hero silhouettes and breathes out into mist
+        auraEnvelope = exp(-distOut * 2.25) * pow(smoothstep(1.0, 0.06, distOut), 1.3);
+        tightRim = exp(-distOut * 11.0) * outsideHero;
+
+        // Outer phosphor cloud wrapping around the nearest objects
+        outerEnergy = outsideHero * auraEnvelope * (0.18 + 0.95 * flowWave) * (0.45 + 0.55 * (1.0 - distOut));
+        outerEnergy += outsideHero * exp(-distOut * 4.4) * pow(orbitWave, 2.2) * 0.36;
+        outerEnergy += tightRim * (0.32 + 0.55 * flowWave);
+
+        // Volumetric phosphor energy over 3D surfaces: strongest on nearest objects + moving Z-slice wave
+        innerEnergy = nearPriority * (0.12 + 0.32 * flowWave) * (0.35 + 0.65 * grazing);
+        innerEnergy += zBand * (0.52 + 0.58 * nearPriority);
+        innerEnergy += topoIso * 0.46;
+
+        // Emphasize 3D depth-occlusion edges proportionally to proximity + Z-wave hit
+        contourBoost = (0.30 + 0.70 * nearPriority) * (0.65 + 0.85 * zBand) + relief3D * 0.75;
+        volumeGlow = relief3D * 0.36 + zBand * nearPriority * 0.24;
+        depthTintMix = clamp(1.0 - closeness, 0.0, 1.0);
+
+        // Dim bright far mist sky softly into deeper slate so foreground 3D depth & RGB dots pop cleanly
+        dimAlpha = mix(0.62, 0.16, smoothstep(0.08, 0.65, closeness));
+        dimAlpha = clamp(dimAlpha + outsideHero * auraEnvelope * 0.08, 0.12, 0.68);
+    }
+
+    float dotEnergy = clamp(outerEnergy + innerEnergy, 0.0, 1.2);
 
     // Native screen-pixel crisp rotated RGB phosphor triad grid
     // Sub-lattice spacing is 1/sqrt(3) = 0.57735; max radius 0.205 guarantees ZERO overlap (distinct R/G/B orbs!)
@@ -127,47 +190,43 @@ void main() {
     float energyGate = smoothstep(0.06, 0.24, dotEnergy);
     float dotRadius = mix(0.05, 0.205, smoothstep(0.06, 0.95, dotEnergy));
 
-    // Exact equilateral RGB triad offsets (equidistant 0.57735 from each other, zero color overlap!)
     float dR = hexDot(g + vec2(0.0, 0.0), dotRadius);
     float dG = hexDot(g + vec2(0.5, 0.288675), dotRadius);
     float dB = hexDot(g + vec2(0.0, 0.577350), dotRadius);
 
-    // Crisp, velvety phosphor chromatic balance (warm coral-red, emerald-lime, electric sapphire-violet)
-    float phase = (flowP.x * 2.6 + flowP.y * 2.0) - t * 1.15 + distOut * 2.4;
-    vec3 colR = vec3(1.00, 0.28, 0.24) * (0.76 + 0.34 * sin(phase + 0.3));
+    // Refined phosphor spectrum (shifts slightly warmer on closest 3D surfaces, cooler in deeper Z-slices)
+    float phase = (flowP.x * 2.6 + flowP.y * 2.0) - t * 1.15 + distOut * 2.4 - depthTintMix * 1.9;
+    vec3 colR = vec3(1.00, 0.28, 0.24) * (0.76 + 0.34 * sin(phase + 0.3)) * mix(1.0, 0.62, depthTintMix * depthMode);
     vec3 colG = vec3(0.24, 0.96, 0.44) * (0.76 + 0.34 * sin(phase + 2.3));
-    vec3 colB = vec3(0.32, 0.48, 1.00) * (0.76 + 0.34 * sin(phase + 4.3));
+    vec3 colB = vec3(0.32, 0.48, 1.00) * (0.76 + 0.34 * sin(phase + 4.3)) * mix(1.0, 1.22, depthTintMix * depthMode);
 
-    // Keep dot luminance rich & saturated (never clipping to flat white!)
     vec3 phosphorDots = (dR * colR + dG * colG + dB * colB) * energyGate * (0.35 + 0.85 * dotEnergy);
 
-    // Soft velvety indigo/violet/amber atmospheric bloom strictly beneath the bright ribbons
+    // Soft velvety indigo/amber atmospheric bloom beneath active ribbons
     vec3 atmoTint = mix(
         vec3(0.30, 0.36, 0.72),
         vec3(0.86, 0.56, 0.16),
-        0.5 + 0.5 * sin(phase * 0.9)
+        (0.5 + 0.5 * sin(phase * 0.9)) * (1.0 - 0.55 * depthTintMix * depthMode)
     );
-    vec3 underBloom = atmoTint * (outerEnergy * 0.24 + tightRim * 0.16);
+    float bloomScale = mix(0.22, 0.15, depthMode);
+    vec3 underBloom = atmoTint * (outerEnergy * bloomScale + tightRim * 0.14 + volumeGlow * 0.85);
 
-    // Refined traveling contour glint along the exact 3D silhouette (sleek & colored, not harsh white!)
+    // Refined traveling contour glint along silhouettes & 3D depth occlusion boundaries
     float rimTravel = pow(0.5 + 0.5 * sin(dot(p, tangent) * 6.5 - t * 2.8 + flowP.x * 2.0), 2.8);
     vec3 nanodeGold = vec3(1.00, 0.74, 0.14);
     vec3 coolCyan = vec3(0.34, 0.74, 1.00);
-    vec3 contourColor = mix(coolCyan, nanodeGold, 0.52 + 0.48 * sin(phase * 0.7));
-    float contourGlow = edge * (0.18 + 0.62 * rimTravel) + tightRim * (0.10 + 0.32 * rimTravel);
+    float goldWeight = mix(0.52 + 0.48 * sin(phase * 0.7), 1.0 - depthTintMix * 0.85, depthMode);
+    vec3 contourColor = mix(coolCyan, nanodeGold, clamp(goldWeight, 0.0, 1.0));
 
-    vec3 emissive = phosphorDots * 0.92 + underBloom + contourColor * contourGlow * 0.55;
+    float contourGlow = edge * (0.18 + 0.62 * rimTravel) + tightRim * (0.10 + 0.32 * rimTravel);
+    contourGlow *= mix(1.0, max(0.35, contourBoost), depthMode);
+
+    vec3 emissive = phosphorDots * 0.92 + underBloom + contourColor * contourGlow * 0.56;
 
     // Gentle frame-edge feather
     vec2 borderDist = min(v_uv, 1.0 - v_uv);
     float frameFeather = smoothstep(0.0, 0.03, min(borderDist.x, borderDist.y));
     emissive *= (0.75 + 0.25 * frameFeather);
-
-    // Subtle dark velvet backdrop outside objects so RGB dots glow like OLED phosphors;
-    // keep rendered 3D object crisp and faithful inside (minimal 10% dimming)
-    float dimAlpha = mix(0.46, 0.10, objMask);
-    // Slightly deepen the shadow directly behind the glowing phosphor field so dot gaps look crisp
-    dimAlpha = clamp(dimAlpha + outside * auraEnvelope * 0.12, 0.0, 0.62);
 
     fragColor = vec4(clamp(emissive * fadeIn, 0.0, 1.0), clamp(dimAlpha * fadeIn, 0.0, 0.72));
 }
@@ -293,6 +352,18 @@ def _jfa_euclidean_distance(seed_mask, max_radius: float):
     return np.clip(dist / max(max_radius, 1.0), 0.0, 1.0).astype(np.float32)
 
 
+def _compute_dist_out_fast(seed_float, h: int, w: int, radius_fraction: float = 0.30):
+    """Compute smooth normalized outer Euclidean distance at half-res JFA and bilinearly upsample."""
+    jfa_scale = min(1.0, float(_JFA_MAX_DIM) / float(max(w, h)))
+    jw = max(32, int(round(w * jfa_scale)))
+    jh = max(32, int(round(h * jfa_scale)))
+    mask_small = _bilinear_resize_2d(seed_float, jh, jw)
+    aura_radius_small = max(10.0, float(min(jw, jh)) * radius_fraction)
+    dist_small = _jfa_euclidean_distance(mask_small >= 0.45, aura_radius_small)
+    dist_out = _bilinear_resize_2d(dist_small, h, w)
+    return _smooth_blur(dist_out, radius=1, passes=1)
+
+
 def _load_rgba_array_blender_main_thread(image_path: str):
     """Load an image into a compact <=_FIELD_MAX_DIM bottom-to-top (h, w, 4) float32 sRGB array.
     Works natively in stock Blender without Pillow.
@@ -391,8 +462,51 @@ def _extract_object_mask(rgb, alpha, grad_mag):
     return np.clip((salience / sal_hi - 0.35) * 1.8, 0.0, 1.0)
 
 
-def _compute_field_from_rgba(arr) -> Optional[tuple[int, int, object]]:
-    """Build (w, h, contiguous_float32_rgba) contour field texture from (h, w, 4) float32 array (~25ms)."""
+def _compute_depth_field_from_rgba(arr) -> Optional[tuple[int, int, object]]:
+    """Build (w, h, contiguous_float32_rgba) 3D depth-volumetric field from a Mist depth image.
+    Blender Mist polarity: 0.0 (black) = closest foreground, 1.0 (white/light) = far background/sky.
+    """
+    import numpy as np
+
+    h, w, _ = arr.shape
+    rgb = np.clip(arr[:, :, :3], 0.0, 1.0)
+    lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
+
+    # Normalize Mist depth robustly into 3D closeness (1.0 = closest to camera, 0.0 = far mist/sky)
+    d_far = float(np.percentile(lum, 98.5))
+    d_near = float(np.percentile(lum, 1.5))
+    span = max(d_far - d_near, 0.06)
+    closeness = np.clip((d_far - lum) / span, 0.0, 1.0).astype(np.float32)
+
+    # Detect 3D depth-discontinuity occlusion contours (strongest where foreground overlaps background)
+    depth_grad = _compute_sobel_edges(closeness)
+    grad_hi = max(0.16, float(np.percentile(depth_grad, 97)))
+    edge = np.clip((depth_grad / grad_hi) * (0.25 + 0.85 * closeness), 0.0, 1.0).astype(np.float32)
+
+    # Identify closest hero foreground objects so the RGB phosphor aura clings to nearest 3D volumes first
+    fg_pixels = closeness[closeness > 0.14]
+    if fg_pixels.size > 64:
+        hero_thresh = max(0.45, min(0.75, float(np.percentile(fg_pixels, 42))))
+    else:
+        hero_thresh = 0.50
+    hero_mask = np.clip((closeness - (hero_thresh - 0.12)) / 0.24, 0.0, 1.0).astype(np.float32)
+
+    dist_out = _compute_dist_out_fast(hero_mask, h, w, radius_fraction=0.28)
+
+    # Smooth 3D depth surface field (its gradient gives noise-free 3D relief normals & tangent contours)
+    r_pot = max(4, int(round(min(w, h) * 0.028)))
+    smooth_depth = _smooth_blur(closeness, radius=r_pot, passes=2)
+
+    field = np.stack([closeness, edge, dist_out, smooth_depth], axis=2)
+    flat = np.ascontiguousarray(field.ravel(), dtype=np.float32)
+    return w, h, flat
+
+
+def _compute_field_from_rgba(arr, is_depth: bool = False) -> Optional[tuple[int, int, object]]:
+    """Build (w, h, contiguous_float32_rgba) contour or 3D depth-volume field texture."""
+    if is_depth:
+        return _compute_depth_field_from_rgba(arr)
+
     import numpy as np
 
     h, w, _ = arr.shape
@@ -411,15 +525,7 @@ def _compute_field_from_rgba(arr) -> Optional[tuple[int, int, object]]:
     inner_edge = np.clip(grad_mag * 1.85, 0.0, 1.0) * (0.15 + 0.85 * obj_mask)
     edge = np.clip(np.maximum(sil_edge, inner_edge * 0.65), 0.0, 1.0)
 
-    # Fast half-resolution JFA for exact Euclidean outer distance (bilinearly upsampled cleanly)
-    jfa_scale = min(1.0, float(_JFA_MAX_DIM) / float(max(w, h)))
-    jw = max(32, int(round(w * jfa_scale)))
-    jh = max(32, int(round(h * jfa_scale)))
-    mask_small = _bilinear_resize_2d(obj_mask, jh, jw)
-    aura_radius_small = max(10.0, float(min(jw, jh)) * 0.30)
-    dist_small = _jfa_euclidean_distance(mask_small >= 0.45, aura_radius_small)
-    dist_out = _bilinear_resize_2d(dist_small, h, w)
-    dist_out = _smooth_blur(dist_out, radius=1, passes=1)
+    dist_out = _compute_dist_out_fast(obj_mask, h, w, radius_fraction=0.30)
 
     # Silky C-infinity smooth silhouette potential (zero medial-axis seams!)
     r_pot = max(8, int(round(min(w, h) * 0.055)))
@@ -443,6 +549,7 @@ def _ensure_shader():
     info.vertex_out(vert_out)
     info.push_constant("MAT4", "u_mvp")
     info.push_constant("FLOAT", "u_time")
+    info.push_constant("FLOAT", "u_is_depth")
     info.push_constant("VEC2", "u_rect_size")
     info.push_constant("VEC2", "u_field_texel")
     info.sampler(0, "FLOAT_2D", "u_field")
@@ -525,6 +632,7 @@ def _draw_callback():
         shader.bind()
         shader.uniform_float("u_mvp", mvp)
         shader.uniform_float("u_time", float(time.perf_counter() - _state["start_time"]))
+        shader.uniform_float("u_is_depth", 1.0 if _state["is_depth"] else 0.0)
         shader.uniform_float("u_rect_size", (rect_w, rect_h))
         shader.uniform_float("u_field_texel", (1.0 / max(1.0, float(tw)), 1.0 / max(1.0, float(th))))
         shader.uniform_sampler("u_field", tex)
@@ -554,9 +662,10 @@ def _redraw_timer():
     return _FPS_INTERVAL
 
 
-def _activate_on_main_thread(field) -> None:
+def _activate_on_main_thread(field, is_depth: bool = False) -> None:
     _state["pending_field"] = field
     _state["texture"] = None
+    _state["is_depth"] = bool(is_depth)
     _state["start_time"] = time.perf_counter()
     _state["active"] = True
 
@@ -570,7 +679,7 @@ def _activate_on_main_thread(field) -> None:
     _tag_image_editors_redraw()
 
 
-def start_overlay_main_thread(image_path: str) -> None:
+def start_overlay_main_thread(image_path: str, is_depth: bool = False) -> None:
     """Call directly on Blender's main thread (e.g. right before triggering F12)."""
     if not image_path or not os.path.isfile(image_path):
         return
@@ -578,10 +687,10 @@ def start_overlay_main_thread(image_path: str) -> None:
         rgba = _load_rgba_array_blender_main_thread(image_path)
         if rgba is None:
             return
-        field = _compute_field_from_rgba(rgba)
+        field = _compute_field_from_rgba(rgba, is_depth=is_depth)
         if field is None:
             return
-        _activate_on_main_thread(field)
+        _activate_on_main_thread(field, is_depth=is_depth)
     except Exception as exc:
         print(f"[NANO BANANA] Could not start GPU render overlay: {exc}")
 

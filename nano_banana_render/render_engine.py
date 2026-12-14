@@ -260,14 +260,17 @@ class BananaOTRender(bpy.types.Operator):
                 pass
             return {'CANCELLED'}
 
-        # --- Step 2: Activate 60 FPS GPU shader overlay & trigger F12 render ---
-        render_overlay.start_overlay_main_thread(path)
+        # --- Step 2: Activate 60 FPS GPU shader overlay (if enabled in Preferences) & trigger F12 render ---
+        enable_anim = bool(getattr(prefs.preferences, "enable_render_animation", True)) if prefs else True
+        if enable_anim:
+            render_overlay.start_overlay_main_thread(path, is_depth=(props.render_mode == 'DEPTH'))
         try:
             render_res = bpy.ops.render.render('INVOKE_DEFAULT')
         except Exception:
-            render_overlay.stop_overlay()
+            if enable_anim:
+                render_overlay.stop_overlay()
             raise
-        if 'CANCELLED' in render_res:
+        if enable_anim and 'CANCELLED' in render_res:
             render_overlay.stop_overlay()
 
         return {'FINISHED'}
