@@ -175,46 +175,54 @@ void main() {
     float depthCoolMix = 0.0;
 
     if (depthMode < 0.5) {
-        // ---- EEVEE / COLOR: GOOGLE-STYLE TURBULENT AURORA STREAMING & CATCHING ON EDGES ----
+        // ---- EEVEE / COLOR: TURBULENT AURORA FLOWING AROUND SOLID OBJECTS (ZERO OVERLAP INSIDE) ----
         float objMask = ch0;
         float outside = 1.0 - objMask;
 
-        // Bold sweeping aurora curtain across the whole frame (stronger outside, silky translucent over object)
-        float globalCurtain = auroraWave * leftPulse * mix(0.96, 0.34, objMask);
-        // Smooth turbulent streamers catching right on silhouette edges & billowing into the downwind wake
-        float catchPlume = (localEdgeCatch * 0.68 + smoothWake * outside * 0.95) * (0.14 + 1.12 * auroraWave);
+        // Keep solid object interior crystal-clear; aurora flows strictly around the exterior & kisses the bevel rim
+        float solidCore = objMask * smoothstep(0.20, 0.75, smoothPot);
+        float rimKiss = objMask * (1.0 - solidCore) * edge * (0.12 + 0.55 * auroraWave);
 
-        energy = globalCurtain + catchPlume * 0.72;
+        // Bold sweeping aurora curtain across the open space around the object
+        float outerCurtain = outside * auroraWave * leftPulse * 0.98;
+        // Turbulent wrap & downwind wake strictly outside the silhouette where wind bends around the edges
+        float outerCatch = outside * (localEdgeCatch * 0.82 + smoothWake * 0.95) * (0.16 + 1.10 * auroraWave);
 
-        // Velvety dark backdrop in quiet valleys so glowing aurora ribbons pop like Google's shader
-        dimAlpha = mix(0.46, 0.12, objMask);
-        dimAlpha = clamp(dimAlpha + (1.0 - auroraWave) * 0.14 * outside, 0.08, 0.58);
+        energy = outerCurtain + outerCatch * 0.76 + rimKiss * 0.42;
+
+        // Velvety dark backdrop ONLY outside the object; 0% veil/dimming on the solid 3D object itself!
+        dimAlpha = outside * (0.46 + (1.0 - auroraWave) * 0.14);
+        dimAlpha = clamp(dimAlpha, 0.0, 0.58);
     } else {
-        // ---- DEPTH / MIST: 3D VOLUMETRIC AURORA BILLOWING OVER NEAREST OBJECTS & RELIEF ----
+        // ---- DEPTH / MIST: 3D VOLUMETRIC AURORA FLOWING AROUND NEAREST VOLUMES ----
         float closeness = ch0;
         float nearWeight = pow(closeness, 1.25);
         float upwindNear = clamp(up1.a * 0.65 + up2.a * 0.45, 0.0, 1.0);
+        // Protect interior of closest hero bodies so the aurora wraps around them instead of hiding them
+        float heroBody = smoothstep(0.58, 0.88, closeness);
+        float outsideHero = 1.0 - heroBody;
 
-        // 3D volumetric Z-scan pulse synchronized with the left-to-right Northern Lights flow
+        // 3D volumetric Z-scan pulse sweeping smoothly across depth planes
         float scanZ = 0.88 - 0.60 * (0.5 - 0.5 * cos(t * 0.95));
-        float zSlice = exp(-pow((closeness - scanZ) * 4.2, 2.0)) * smoothstep(0.06, 0.30, closeness);
+        float zSlice = exp(-pow((closeness - scanZ) * 4.6, 2.0)) * smoothstep(0.06, 0.30, closeness);
 
-        // 3D surface slope catching the sweeping aurora wind (pseudo-normal from depth gradient)
+        // 3D surface slope catching the sweeping aurora wind strictly on grazing edges/curvature
         vec3 n3d = normalize(vec3(grad * 11.0, 0.32));
-        float slopeCatch = pow(clamp(1.0 - n3d.z, 0.0, 1.0), 1.3) * (0.35 + 0.65 * max(0.0, dot(n3d.xy, windDir)));
+        float slopeCatch = pow(clamp(1.0 - n3d.z, 0.0, 1.0), 1.45) * (0.35 + 0.65 * max(0.0, dot(n3d.xy, windDir)));
 
-        // Foreground objects & their downwind wakes catch rich aurora waves; far mist gets soft atmospheric wave
-        float scenePresence = 0.24 + 0.76 * max(nearWeight, upwindNear * 0.78);
-        float globalCurtain = auroraWave * leftPulse * scenePresence;
-        float volumePlume = (localEdgeCatch * (0.30 + 0.85 * nearWeight) + smoothWake * 0.65 + slopeCatch * 0.80) * (0.14 + 1.08 * auroraWave);
-        float zPulse = zSlice * (0.45 + 0.65 * auroraWave) * (0.40 + 0.60 * nearWeight);
+        // Flowing aurora hugs the exterior of nearest 3D silhouettes, trails downwind, and subtly kisses 3D edges
+        float airPresence = outsideHero * (0.24 + 0.76 * max(smoothstep(0.08, 0.55, closeness), upwindNear * 0.85));
+        float outerCurtain = auroraWave * leftPulse * airPresence;
+        float edgePlume = (localEdgeCatch * (0.35 + 0.85 * nearWeight) + outsideHero * smoothWake * 0.75 + slopeCatch * 0.65)
+            * (0.14 + 1.02 * auroraWave);
+        float zPulse = zSlice * (0.35 + 0.55 * auroraWave) * mix(0.65, 0.28, heroBody);
 
-        energy = globalCurtain + volumePlume * 0.62 + zPulse * 0.75;
+        energy = outerCurtain + edgePlume * 0.58 + zPulse * 0.68;
         depthCoolMix = clamp(1.0 - max(closeness, upwindNear * 0.6), 0.0, 1.0);
 
-        // Deepen bright far mist gently so foreground 3D volumes & colorful aurora waves pop dramatically
-        dimAlpha = mix(0.60, 0.18, smoothstep(0.08, 0.68, closeness));
-        dimAlpha = clamp(dimAlpha + (1.0 - auroraWave) * 0.10, 0.14, 0.66);
+        // Deepen bright far mist gently while keeping closest foreground 3D silhouettes crisp and clean
+        dimAlpha = mix(0.58, 0.04, smoothstep(0.12, 0.72, closeness));
+        dimAlpha = clamp(dimAlpha + outsideHero * (1.0 - auroraWave) * 0.08, 0.02, 0.64);
     }
 
     energy = clamp(energy, 0.0, 1.38);
