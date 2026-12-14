@@ -14,6 +14,7 @@ This avoids the render-lock issue where opengl() fails during F12.
 import bpy
 import math
 import os
+import sys
 import threading
 import time
 import tempfile
@@ -60,6 +61,192 @@ _omni_submission_active = False
 _omni_autotrigger_pending = False
 _omni_last_submission_finished_at = 0.0
 _OMNI_SUBMISSION_COOLDOWN_SECONDS = 5.0
+_render_view_state = {
+    "result_ready": False,
+}
+
+
+def _list_process_visible_hwnds_win32() -> dict[int, str]:
+    """Return {hwnd: title} for visible top-level windows belonging to this Blender process (Windows only)."""
+    if sys.platform != "win32":
+        return {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        my_pid = os.getpid()
+        found: dict[int, str] = {}
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum_cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value != my_pid:
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            found[int(hwnd)] = buf.value
+            return True
+
+        user32.EnumWindows(_enum_cb, 0)
+        return found
+    except Exception:
+        return {}
+
+
+def _maximize_render_window_win32(pre_hwnds: set[int]) -> bool:
+    """Maximize Blender's popup Render window on Windows. Returns True if a maximize was triggered."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        cur = _list_process_visible_hwnds_win32()
+        target_hwnd = None
+
+        # Priority 1: brand-new popup window created right after invoking F12
+        for hwnd in cur:
+            if hwnd not in pre_hwnds:
+                target_hwnd = hwnd
+                break
+
+        # Priority 2: already-open secondary Render popup window
+        if target_hwnd is None and len(cur) > 1:
+            for hwnd, title in cur.items():
+                low = title.lower()
+                if "blender render" in low or "рендер" in low:
+                    target_hwnd = hwnd
+                    break
+
+        if target_hwnd is not None and not user32.IsZoomed(target_hwnd):
+            user32.ShowWindow(target_hwnd, 3)  # SW_MAXIMIZE
+            return True
+    except Exception as exc:
+        print(f"[NANO BANANA] Could not maximize render window: {exc}")
+    return False
+
+
+def _fit_render_result_in_editors() -> bool:
+    """Fit Render Result cleanly into every Image Editor currently displaying it."""
+    fitted = False
+    try:
+        wm = bpy.context.window_manager
+        if not wm:
+            return False
+        for win in wm.windows:
+            for area in win.screen.areas:
+                if area.type != 'IMAGE_EDITOR':
+                    continue
+                space = next((s for s in area.spaces if s.type == 'IMAGE_EDITOR'), None)
+                img = getattr(space, "image", None) if space else None
+                if not img or img.type != 'RENDER_RESULT':
+                    continue
+                region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+                if not region or region.width < 16 or region.height < 16:
+                    continue
+                with bpy.context.temp_override(window=win, screen=win.screen, area=area, region=region):
+                    bpy.ops.image.view_all(fit_view=True)
+                area.tag_redraw()
+                fitted = True
+    except Exception as exc:
+        print(f"[NANO BANANA] Auto-fit render view skipped: {exc}")
+    return fitted
+
+
+def _schedule_maximize_and_fit_render_window(pre_hwnds: set[int]) -> None:
+    """Maximize newly opened Render Window and fit Render Result neatly on screen once dimensions settle."""
+    state = {"maximized": False, "wait_after_max": 0, "ticks": 0}
+
+    def _tick():
+        state["ticks"] += 1
+        if state["ticks"] > 45:
+            return None
+
+        if not state["maximized"]:
+            if _maximize_render_window_win32(pre_hwnds):
+                state["maximized"] = True
+                state["wait_after_max"] = 2
+                return 0.05
+            if state["ticks"] >= 4:
+                state["maximized"] = True
+
+        if state["wait_after_max"] > 0:
+            state["wait_after_max"] -= 1
+            return 0.05
+
+        if not _render_view_state["result_ready"] and state["ticks"] < 25:
+            return 0.04
+
+        if _fit_render_result_in_editors():
+            return None
+        return 0.05
+
+    bpy.app.timers.register(_tick, first_interval=0.02)
+
+
+def _swap_image_preserving_rect(win, area, space, ai_img) -> None:
+    """Swap space.image to ai_img while keeping the exact on-screen bounding box (zero zoom jump)."""
+    region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+    old_rect = None
+    if region and region.width >= 16 and region.height >= 16:
+        try:
+            x0, y0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
+            x1, y1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
+            sw = abs(float(x1) - float(x0))
+            sh = abs(float(y1) - float(y0))
+            if sw > 8.0 and sh > 8.0:
+                old_rect = (0.5 * (float(x0) + float(x1)), 0.5 * (float(y0) + float(y1)), sw, sh)
+        except Exception:
+            old_rect = None
+
+    space.image = ai_img
+    if ai_img.channels == 4 and hasattr(space, "display_channels"):
+        space.display_channels = 'COLOR_ALPHA'
+
+    if not region or region.width < 16 or region.height < 16:
+        return
+
+    new_w = int(ai_img.size[0]) if len(ai_img.size) >= 2 else 0
+    new_h = int(ai_img.size[1]) if len(ai_img.size) >= 2 else 0
+
+    try:
+        with bpy.context.temp_override(window=win, screen=win.screen, area=area, region=region):
+            if old_rect is None or new_w <= 0 or new_h <= 0:
+                bpy.ops.image.view_all(fit_view=True)
+                return
+
+            old_cx, old_cy, old_sw, old_sh = old_rect
+            target_ratio = min(old_sw / float(new_w), old_sh / float(new_h))
+            target_ratio = max(0.01, min(64.0, target_ratio))
+            bpy.ops.image.view_zoom_ratio(ratio=target_ratio)
+
+            nx0, ny0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
+            nx1, ny1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
+            new_cx = 0.5 * (float(nx0) + float(nx1))
+            new_cy = 0.5 * (float(ny0) + float(ny1))
+            new_sw = max(1.0, abs(float(nx1) - float(nx0)))
+            new_sh = max(1.0, abs(float(ny1) - float(ny0)))
+
+            err_before = abs(new_cx - old_cx) + abs(new_cy - old_cy)
+            if err_before > 1.0:
+                dx_norm = (new_cx - old_cx) / new_sw
+                dy_norm = (new_cy - old_cy) / new_sh
+                bpy.ops.image.view_pan(offset=(dx_norm, dy_norm))
+
+                cx0, cy0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
+                cx1, cy1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
+                err_after = abs(0.5 * (float(cx0) + float(cx1)) - old_cx) + abs(
+                    0.5 * (float(cy0) + float(cy1)) - old_cy
+                )
+                if err_after > err_before:
+                    bpy.ops.image.view_pan(offset=(-2.0 * dx_norm, -2.0 * dy_norm))
+    except Exception as exc:
+        print(f"[NANO BANANA] Preserve image rect fallback: {exc}")
 
 
 def _begin_omni_submission():
@@ -261,6 +448,8 @@ class BananaOTRender(bpy.types.Operator):
             return {'CANCELLED'}
 
         # --- Step 2: Activate 60 FPS GPU shader overlay (if enabled in Preferences) & trigger F12 render ---
+        _render_view_state["result_ready"] = False
+        pre_hwnds = set(_list_process_visible_hwnds_win32().keys())
         enable_anim = bool(getattr(prefs.preferences, "enable_render_animation", True)) if prefs else True
         if enable_anim:
             render_overlay.start_overlay_main_thread(path, is_depth=(props.render_mode == 'DEPTH'))
@@ -270,8 +459,11 @@ class BananaOTRender(bpy.types.Operator):
             if enable_anim:
                 render_overlay.stop_overlay()
             raise
-        if enable_anim and 'CANCELLED' in render_res:
-            render_overlay.stop_overlay()
+        if 'CANCELLED' in render_res:
+            if enable_anim:
+                render_overlay.stop_overlay()
+        else:
+            _schedule_maximize_and_fit_render_window(pre_hwnds)
 
         return {'FINISHED'}
 
@@ -460,6 +652,7 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 self.update_result(result)
             except Exception as exc:
                 print(f"[NANO BANANA] Crisp preview upload skipped: {exc}")
+        _render_view_state["result_ready"] = True
 
         worker_thread = threading.Thread(target=_api_worker, daemon=True)
         worker_thread.start()
@@ -1711,10 +1904,12 @@ def _finalize_render_in_main_thread(image_data: bytes, prompt: str, scene, elaps
             for area in window.screen.areas:
                 if area.type == 'IMAGE_EDITOR':
                     for space in area.spaces:
-                        if space.type == 'IMAGE_EDITOR' and getattr(space.image, 'name', '') == 'Render Result':
-                            space.image = ai_img
-                            if ai_img.channels == 4 and hasattr(space, "display_channels"):
-                                space.display_channels = 'COLOR_ALPHA'
+                        img = getattr(space, 'image', None)
+                        is_rr = img is not None and (
+                            getattr(img, 'type', '') == 'RENDER_RESULT' or getattr(img, 'name', '') == 'Render Result'
+                        )
+                        if space.type == 'IMAGE_EDITOR' and is_rr:
+                            _swap_image_preserving_rect(window, area, space, ai_img)
                 area.tag_redraw()
 
 
