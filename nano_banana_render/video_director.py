@@ -302,7 +302,7 @@ class VideoDirectorProperties(PropertyGroup):
 
 
 def _get_configured_token(context) -> str:
-    addon = context.preferences.addons.get("nano_banana_render")
+    addon = context.preferences.addons.get(__package__)
     if not addon or not hasattr(addon.preferences, "beta_token"):
         return ""
     token = addon.preferences.beta_token.strip()

@@ -239,7 +239,7 @@ class NANO_BANANA_PT_ImageEditor(Panel):
         
         # ─── Beta Token Status (Shared with 3D Viewport) ───
         scene_props = context.scene.gemini_render
-        prefs = context.preferences.addons.get("nano_banana_render")
+        prefs = context.preferences.addons.get(__package__)
         has_token = prefs and hasattr(prefs.preferences, 'beta_token') and prefs.preferences.beta_token.strip()
         
         if not has_token:
@@ -585,7 +585,7 @@ class NanoBananaOTApplyEdit(Operator):
             return {'CANCELLED'}
         
         # Validate beta token
-        prefs = context.preferences.addons.get("nano_banana_render")
+        prefs = context.preferences.addons.get(__package__)
         has_token = prefs and hasattr(prefs.preferences, 'beta_token') and prefs.preferences.beta_token.strip()
         if not has_token:
             self.report({'ERROR'}, "Beta token not set. Enter it in addon preferences.")

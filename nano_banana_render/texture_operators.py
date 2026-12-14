@@ -33,7 +33,7 @@ def _get_cost(props) -> int:
 
 
 def _get_token() -> str:
-    prefs = bpy.context.preferences.addons.get("nano_banana_render")
+    prefs = bpy.context.preferences.addons.get(__package__)
     if prefs and hasattr(prefs.preferences, "beta_token"):
         return prefs.preferences.beta_token.strip()
     return ""

@@ -50,7 +50,7 @@ class GeminiOTAIRender(Operator):
                 self.current_thread.join(timeout=2.0)
             
             # Validate beta token
-            prefs = context.preferences.addons.get("nano_banana_render")
+            prefs = context.preferences.addons.get(__package__)
             has_token = prefs and hasattr(prefs.preferences, 'beta_token') and prefs.preferences.beta_token.strip()
             if not has_token:
                 error_msg = "No beta token. Go to Edit → Preferences → Add-ons → Nano Banana"
@@ -160,7 +160,7 @@ class GeminiOTValidateApiKey(Operator):
     def execute(self, context):
         """Validate configured token."""
         try:
-            prefs = context.preferences.addons.get("nano_banana_render")
+            prefs = context.preferences.addons.get(__package__)
             if not prefs or not hasattr(prefs.preferences, 'beta_token'):
                 self.report({'ERROR'}, "Addon preferences not found")
                 return {'CANCELLED'}
@@ -952,7 +952,7 @@ class BananaOTGoogleLogin(Operator):
 
                     def _save_credentials():
                         try:
-                            prefs = bpy.context.preferences.addons.get("nano_banana_render")
+                            prefs = bpy.context.preferences.addons.get(__package__)
                             if prefs and hasattr(prefs.preferences, "beta_token"):
                                 prefs.preferences.beta_token = api_key
                                 logger.info("API key saved automatically for %s", email)
@@ -1047,7 +1047,7 @@ class BananaOTLogout(Operator):
     bl_description = "Clear saved credentials and log out"
 
     def execute(self, context):
-        prefs = context.preferences.addons.get("nano_banana_render")
+        prefs = context.preferences.addons.get(__package__)
         if prefs and hasattr(prefs.preferences, "beta_token"):
             prefs.preferences.beta_token = ""
 

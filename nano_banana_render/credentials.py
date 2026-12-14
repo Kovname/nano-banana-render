@@ -71,7 +71,7 @@ def restore_credentials_on_startup() -> None:
     data = load_credentials_file()
     if data.get("api_key"):
         try:
-            prefs = bpy.context.preferences.addons.get("nano_banana_render")
+            prefs = bpy.context.preferences.addons.get(__package__)
             if prefs and hasattr(prefs.preferences, "beta_token"):
                 current = prefs.preferences.beta_token.strip()
                 if not current:

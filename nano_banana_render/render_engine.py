@@ -106,7 +106,7 @@ class BananaOTRender(bpy.types.Operator):
             return {'CANCELLED'}
 
         # Validate beta token
-        prefs = context.preferences.addons.get("nano_banana_render")
+        prefs = context.preferences.addons.get(__package__)
         token = ""
         if prefs and hasattr(prefs.preferences, 'beta_token'):
             token = prefs.preferences.beta_token.strip()
@@ -371,7 +371,7 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
 
         # Determine token for direct vs server API
         token = ""
-        prefs = bpy.context.preferences.addons.get("nano_banana_render")
+        prefs = bpy.context.preferences.addons.get(__package__)
         if prefs and hasattr(prefs.preferences, "beta_token"):
             token = prefs.preferences.beta_token.strip()
 
@@ -1390,7 +1390,7 @@ class NanodeOmniRenderEngine(bpy.types.RenderEngine):
         from . import beta_api, gemini_api
 
         try:
-            prefs = bpy.context.preferences.addons.get("nano_banana_render")
+            prefs = bpy.context.preferences.addons.get(__package__)
             token = prefs.preferences.beta_token.strip() if prefs else ""
             omni_prompt = _build_omni_prompt(
                 props.prompt,

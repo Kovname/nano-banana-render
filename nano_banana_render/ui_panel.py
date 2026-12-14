@@ -498,7 +498,7 @@ class BananaPTRenderPanel(Panel):
         layout.prop(props, "ai_model")
         
         # Credit cost hint for current model
-        prefs = context.preferences.addons.get("nano_banana_render")
+        prefs = context.preferences.addons.get(__package__)
         has_token = prefs and hasattr(prefs.preferences, 'beta_token') and prefs.preferences.beta_token.strip()
         token = prefs.preferences.beta_token.strip() if has_token else ""
         is_credit_user = auth_utils.is_nanode_token(token)
@@ -691,7 +691,7 @@ class BananaPTOmniEngine(Panel):
         layout.use_property_decorate = False
 
         props = context.scene.gemini_render
-        prefs = context.preferences.addons.get("nano_banana_render")
+        prefs = context.preferences.addons.get(__package__)
         token = ""
         if prefs and hasattr(prefs.preferences, 'beta_token'):
             token = prefs.preferences.beta_token.strip()
@@ -1211,7 +1211,7 @@ class BananaPTTexturingNpanel(Panel):
         obj = context.active_object
 
         # ── Auth ──
-        prefs = context.preferences.addons.get("nano_banana_render")
+        prefs = context.preferences.addons.get(__package__)
         has_token = (prefs and hasattr(prefs.preferences, 'beta_token')
                      and prefs.preferences.beta_token.strip())
         token = prefs.preferences.beta_token.strip() if has_token else ""

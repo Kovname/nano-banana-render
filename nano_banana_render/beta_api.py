@@ -22,7 +22,7 @@ def _get_server_url() -> str:
 def _get_token() -> str:
     """Get the beta token from addon preferences."""
     import bpy
-    prefs = bpy.context.preferences.addons.get("nano_banana_render")
+    prefs = bpy.context.preferences.addons.get(__package__)
     if prefs and hasattr(prefs.preferences, "beta_token"):
         return prefs.preferences.beta_token.strip()
     return ""
@@ -31,7 +31,7 @@ def _get_token() -> str:
 def _get_hwid() -> str:
     """Get the hardware ID from addon preferences."""
     import bpy
-    prefs = bpy.context.preferences.addons.get("nano_banana_render")
+    prefs = bpy.context.preferences.addons.get(__package__)
     if prefs and hasattr(prefs.preferences, "hwid"):
         val = prefs.preferences.hwid
         if not val:
@@ -46,7 +46,7 @@ def _get_hwid() -> str:
 def _get_eu_format() -> bool:
     """Check if the user consented to European format data collection."""
     import bpy
-    prefs = bpy.context.preferences.addons.get("nano_banana_render")
+    prefs = bpy.context.preferences.addons.get(__package__)
     if prefs and hasattr(prefs.preferences, "eu_format"):
         return prefs.preferences.eu_format
     return True
