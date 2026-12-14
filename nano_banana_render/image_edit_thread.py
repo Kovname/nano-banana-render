@@ -210,6 +210,8 @@ class ImageEditThread(threading.Thread):
                 print(f"[NANO BANANA] Warning: Could not post-process result: {e}")
             
             self.result_image_data = image_data
+            from . import render_overlay
+            render_overlay.hold_before_frame()
             
             def update_scene_props():
                 if hasattr(bpy.context.scene, 'gemini_render'):
@@ -230,6 +232,8 @@ class ImageEditThread(threading.Thread):
             print("[NANO BANANA] Edit thread finished successfully")
             
         except Exception as e:
+            from . import render_overlay
+            render_overlay.stop_overlay()
             error_msg = str(e)
             print(f"[NANO BANANA] Edit thread error: {error_msg}")
             import traceback
@@ -294,17 +298,44 @@ class ImageEditThread(threading.Thread):
                 
                 print(f"[NANO BANANA] Loaded result as: {new_image_name}")
                 
-                # Switch to new image in ALL Image Editor windows
-                if ensure_image_editor_visible(new_image):
-                    print("[NANO BANANA] All Image Editors updated")
+                # Seamlessly swap open Image Editors preserving exact on-screen rect (zero zoom jump!)
+                from . import render_engine, render_overlay
+                swapped = False
+                wm = bpy.context.window_manager
+                if wm:
+                    for win in wm.windows:
+                        for area in win.screen.areas:
+                            if area.type != 'IMAGE_EDITOR':
+                                continue
+                            for space in area.spaces:
+                                if space.type != 'IMAGE_EDITOR':
+                                    continue
+                                cur_img = getattr(space, 'image', None)
+                                if cur_img and cur_img.name == self.original_image_name:
+                                    render_engine._swap_image_preserving_rect(win, area, space, new_image)
+                                    swapped = True
+                            area.tag_redraw()
+                if not swapped:
+                    if ensure_image_editor_visible(new_image):
+                        print("[NANO BANANA] All Image Editors updated")
+                    else:
+                        print("[NANO BANANA] Warning: No Image Editor found to display result")
                 else:
-                    print("[NANO BANANA] Warning: No Image Editor found to display result")
+                    print("[NANO BANANA] Image Editor swapped seamlessly preserving frame rect")
+
+                # Trigger smooth top-to-bottom turbulent aurora reveal wave over the new image
+                render_overlay.trigger_reveal_transition(
+                    target_image_names={new_image.name},
+                    match_render_result=False,
+                )
                 
                 # Store for history
                 self.result_path_for_history = result_path
                 self.result_image_name_for_history = new_image_name
                 
             except Exception as e:
+                from . import render_overlay
+                render_overlay.stop_overlay()
                 print(f"[NANO BANANA] Error loading result: {e}")
                 import traceback
                 traceback.print_exc()

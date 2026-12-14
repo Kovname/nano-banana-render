@@ -819,6 +819,15 @@ class NanoBananaOTApplyEdit(Operator):
                 image_task=effective_task,
             )
             
+            # Start 60 FPS GPU turbulent aurora overlay in Image Editor (respects Preferences toggle)
+            from . import render_overlay
+            render_overlay.start_overlay_main_thread(
+                final_image_path,
+                is_depth=False,
+                target_image_names={image.name},
+                match_render_result=False,
+            )
+
             thread.start()
             print(f"[NANO BANANA] Edit thread started with model: {model_name}")
             
@@ -830,6 +839,8 @@ class NanoBananaOTApplyEdit(Operator):
             self.report({'INFO'}, "AI edit started in background...")
             
         except Exception as e:
+            from . import render_overlay
+            render_overlay.stop_overlay()
             props.is_editing = False
             props.status_text = f"Error: {str(e)}"
             self.report({'ERROR'}, f"Failed to start edit: {str(e)}")

@@ -1,25 +1,26 @@
 """
-Real-time 60 FPS GPU Shader Overlay for Nanode AI Rendering inside Blender's Image Editor.
+Real-time 60 FPS GPU Shader Overlay for Nanode AI Rendering & Image Editor Editing.
 
 Architecture:
-  1. Once per render (~60-110ms CPU, zero PIL dependency), builds a compact <=288px 4-channel
-     RGBA16F contour/volume field texture from the pre-captured viewport image:
-     - EEVEE / Color mode:
-         R = clean object silhouette mask (exact alpha when transparent, border-separated when opaque)
-         G = crisp object silhouette boundary + subtle 3D geometry/shading creases (Sobel)
-         B = exact Euclidean distance outside objects via fast half-res Jump Flooding (JFA)
-         A = smooth C-infinity silhouette potential field (for aerodynamic streamline deflection)
-     - DEPTH / Mist mode (3D depth-aware volumetric field):
-         R = true 3D camera proximity / closeness (1.0 = closest foreground, 0.0 = far mist/sky)
-         G = 3D depth-discontinuity occlusion contours weighted by closeness
-         B = exact Euclidean distance around the closest hero foreground objects (JFA)
-         A = smooth 3D depth surface field (drives 3D streamline bending & surface relief)
-  2. Renders ONE native-resolution GLSL quad via SpaceImageEditor POST_PIXEL draw handler
-     at 60 FPS directly on the GPU (OpenGL / Vulkan / Metal safe via GPUShaderCreateInfo).
-     - Sweeping domain-warped turbulent aurora flowing left-to-right like Northern Lights
-     - Potential-flow streamline deflection: waves bend organically around 3D objects & catch
-       along edges and depth silhouettes instead of drawing a static flat halo
-     - Ultra-crisp fine rotated hexagonal RGB phosphor dot-matrix (inspired by Google AI shimmer)
+  1. Once per generation (~70-120ms CPU, zero PIL dependency), builds:
+     - A compact <=288px 4-channel RGBA16F contour/volume field texture (`u_field`):
+       * EEVEE / Image Editor mode:
+           R = object silhouette mask
+           G = silhouette boundary + internal 3D creases
+           B = outer Euclidean distance (fast half-res Jump Flooding)
+           A = smooth C-infinity silhouette potential (for aerodynamic streamline bending)
+       * DEPTH / Mist mode:
+           R = true 3D camera closeness (1.0 = nearest foreground, 0.0 = far mist)
+           G = 3D depth-occlusion contours weighted by closeness
+           B = outer Euclidean distance from nearest hero objects
+           A = smooth 3D depth surface field (streamline bending + 3D relief)
+     - A crisp <=1280px RGBA8 snapshot of the pre-render/before image (`u_before`) so when AI finishes,
+       the shader can perform a zero-flicker, top-to-bottom turbulent Northern Lights reveal wave
+       that smoothly unveils the finished AI image underneath.
+  2. Renders ONE native-resolution GLSL quad via SpaceImageEditor POST_PIXEL draw handler at 60 FPS
+     (OpenGL / Vulkan / Metal safe via GPUShaderCreateInfo).
+     - Works seamlessly in BOTH the F12 Render Window (`Render Result` -> `Nano Banana Render`)
+       AND Blender's Image Editor (Inpaint, Smart Points, Upscale, Style Transfer, Remove BG).
 """
 
 from __future__ import annotations
@@ -35,18 +36,28 @@ from gpu_extras.batch import batch_for_shader
 
 
 _FIELD_MAX_DIM = 288
+_BEFORE_MAX_DIM = 1280
 _JFA_MAX_DIM = 96
 _FPS_INTERVAL = 1.0 / 60.0
+_REVEAL_DURATION = 0.95
+_HOLD_TIMEOUT_SECONDS = 3.5
 _IMAGE_EDITOR = "IMAGE_EDITOR"
 
 _state: dict = {
     "active": False,
     "is_depth": False,
+    "match_render_result": True,
+    "target_image_names": set(),
     "start_time": 0.0,
-    "pending_field": None,   # (w, h, contiguous_float32_1d) waiting for GPU upload
-    "texture": None,         # gpu.types.GPUTexture
+    "reveal_mode": 0,          # 0 = waiting aurora, 1 = hold before frame, 2 = sweeping top->bottom reveal
+    "hold_start_time": 0.0,
+    "reveal_start_time": 0.0,
+    "pending_field": None,     # (w, h, contiguous_float32_1d)
+    "pending_before": None,    # (w, h, contiguous_uint8_1d)
+    "texture": None,           # gpu.types.GPUTexture (u_field)
+    "before_texture": None,    # gpu.types.GPUTexture (u_before)
     "tex_size": (256, 256),
-    "shader": None,          # gpu.types.GPUShader
+    "shader": None,            # gpu.types.GPUShader
     "draw_handler": None,
     "timer_registered": False,
 }
@@ -101,7 +112,7 @@ float hexDot(vec2 p, float radius) {
 
 void main() {
     vec4 fld = texture(u_field, v_uv);
-    float ch0 = fld.r;      // EEVEE: objMask | DEPTH: closeness (1=near, 0=far)
+    float ch0 = fld.r;      // EEVEE/Editor: objMask | DEPTH: closeness (1=near, 0=far)
     float edge = fld.g;     // Silhouette / 3D occlusion edges
     float distOut = fld.b;  // Euclidean distance outside foreground objects
     float smoothPot = fld.a;// Smooth potential / smooth 3D depth surface
@@ -118,7 +129,7 @@ void main() {
     vec2 tangent = vec2(-normal.y, normal.x);
 
     float t = u_time;
-    float fadeIn = smoothstep(0.0, 0.40, t);
+    float fadeIn = smoothstep(0.0, 0.35, t);
     float depthMode = u_is_depth;
 
     vec2 rectSafe = max(u_rect_size, vec2(1.0));
@@ -162,12 +173,10 @@ void main() {
     float phase1 = dot(flowP, vec2(2.35, -1.45)) - t * 1.35 + (turb - 0.5) * 4.4 + (q.x - 0.5) * 2.2 - reliefShift;
     float phase2 = dot(flowP, vec2(1.85, 1.65)) - t * 0.95 - (turb - 0.5) * 3.4 + (q.y - 0.5) * 2.4 + reliefShift * 0.6;
 
-    // Silky aurora ribbon fold profile (bright luminous curtain crest + deep velvety valleys)
     float ribbon1 = exp(-pow(sin(phase1) * 1.65, 2.0));
     float ribbon2 = exp(-pow(sin(phase2) * 1.95, 2.0)) * 0.72;
     float auroraWave = clamp(ribbon1 * 0.92 + ribbon2 * 0.65, 0.0, 1.25);
 
-    // Energetic left-edge inflow pulsing smoothly into the frame
     float leftPulse = 0.78 + 0.35 * smoothstep(0.95, 0.0, v_uv.x) * (0.5 + 0.5 * sin(v_uv.y * 2.8 - t * 1.4 + turb * 3.2));
 
     float energy = 0.0;
@@ -175,22 +184,18 @@ void main() {
     float depthCoolMix = 0.0;
 
     if (depthMode < 0.5) {
-        // ---- EEVEE / COLOR: TURBULENT AURORA FLOWING AROUND SOLID OBJECTS (ZERO OVERLAP INSIDE) ----
+        // ---- EEVEE / IMAGE EDITOR: TURBULENT AURORA FLOWING AROUND SOLID OBJECTS ----
         float objMask = ch0;
         float outside = 1.0 - objMask;
 
-        // Keep solid object interior crystal-clear; aurora flows strictly around the exterior & kisses the bevel rim
         float solidCore = objMask * smoothstep(0.20, 0.75, smoothPot);
         float rimKiss = objMask * (1.0 - solidCore) * edge * (0.12 + 0.55 * auroraWave);
 
-        // Bold sweeping aurora curtain across the open space around the object
         float outerCurtain = outside * auroraWave * leftPulse * 0.98;
-        // Turbulent wrap & downwind wake strictly outside the silhouette where wind bends around the edges
         float outerCatch = outside * (localEdgeCatch * 0.82 + smoothWake * 0.95) * (0.16 + 1.10 * auroraWave);
 
         energy = outerCurtain + outerCatch * 0.76 + rimKiss * 0.42;
 
-        // Velvety dark backdrop ONLY outside the object; 0% veil/dimming on the solid 3D object itself!
         dimAlpha = outside * (0.46 + (1.0 - auroraWave) * 0.14);
         dimAlpha = clamp(dimAlpha, 0.0, 0.58);
     } else {
@@ -198,19 +203,15 @@ void main() {
         float closeness = ch0;
         float nearWeight = pow(closeness, 1.25);
         float upwindNear = clamp(up1.a * 0.65 + up2.a * 0.45, 0.0, 1.0);
-        // Protect interior of closest hero bodies so the aurora wraps around them instead of hiding them
         float heroBody = smoothstep(0.58, 0.88, closeness);
         float outsideHero = 1.0 - heroBody;
 
-        // 3D volumetric Z-scan pulse sweeping smoothly across depth planes
         float scanZ = 0.88 - 0.60 * (0.5 - 0.5 * cos(t * 0.95));
         float zSlice = exp(-pow((closeness - scanZ) * 4.6, 2.0)) * smoothstep(0.06, 0.30, closeness);
 
-        // 3D surface slope catching the sweeping aurora wind strictly on grazing edges/curvature
         vec3 n3d = normalize(vec3(grad * 11.0, 0.32));
         float slopeCatch = pow(clamp(1.0 - n3d.z, 0.0, 1.0), 1.45) * (0.35 + 0.65 * max(0.0, dot(n3d.xy, windDir)));
 
-        // Flowing aurora hugs the exterior of nearest 3D silhouettes, trails downwind, and subtly kisses 3D edges
         float airPresence = outsideHero * (0.24 + 0.76 * max(smoothstep(0.08, 0.55, closeness), upwindNear * 0.85));
         float outerCurtain = auroraWave * leftPulse * airPresence;
         float edgePlume = (localEdgeCatch * (0.35 + 0.85 * nearWeight) + outsideHero * smoothWake * 0.75 + slopeCatch * 0.65)
@@ -220,52 +221,106 @@ void main() {
         energy = outerCurtain + edgePlume * 0.58 + zPulse * 0.68;
         depthCoolMix = clamp(1.0 - max(closeness, upwindNear * 0.6), 0.0, 1.0);
 
-        // Deepen bright far mist gently while keeping closest foreground 3D silhouettes crisp and clean
         dimAlpha = mix(0.58, 0.04, smoothstep(0.12, 0.72, closeness));
         dimAlpha = clamp(dimAlpha + outsideHero * (1.0 - auroraWave) * 0.08, 0.02, 0.64);
     }
 
     energy = clamp(energy, 0.0, 1.38);
 
-    // Fine, silky, native-screen-resolution rotated hexagonal RGB phosphor triad dot-matrix
-    // Exact Google reference aesthetic: crisp individually separated R/G/B dots riding silky aurora waves
+    // Fine rotated hexagonal RGB phosphor triad dot-matrix (native screen pixels)
     vec2 px = v_uv * rectSafe;
     vec2 rotPx = mat2(0.89879, -0.43837, 0.43837, 0.89879) * px;
     float pitch = clamp(min(rectSafe.x, rectSafe.y) / 112.0, 5.6, 8.2);
     vec2 g = rotPx / pitch;
 
-    float dotMask = smoothstep(0.06, 0.28, energy);
-    float dotRadius = mix(0.055, 0.215, smoothstep(0.06, 1.05, energy));
-
-    float dR = hexDot(g + vec2(0.0, 0.0), dotRadius);
-    float dG = hexDot(g + vec2(0.5, 0.288675), dotRadius);
-    float dB = hexDot(g + vec2(0.0, 0.577350), dotRadius);
-
-    // Rich iridescent Northern Lights phosphor palette (coral-red, emerald-mint, sapphire-violet, warm gold crests)
     float colorPhase = phase1 * 0.48 + turb * 2.4 - depthCoolMix * 1.45;
     vec3 colR = vec3(1.00, 0.34, 0.28) * (0.72 + 0.42 * sin(colorPhase + 0.1)) * mix(1.0, 0.66, depthCoolMix * depthMode);
     vec3 colG = vec3(0.28, 0.96, 0.50) * (0.72 + 0.42 * sin(colorPhase + 2.1));
     vec3 colB = vec3(0.42, 0.50, 1.00) * (0.74 + 0.40 * sin(colorPhase + 4.1)) * mix(1.0, 1.24, depthCoolMix * depthMode);
 
-    vec3 phosphorDots = (dR * colR + dG * colG + dB * colB) * dotMask * (0.42 + 0.88 * energy);
-
-    // Lush smoky violet/pearl/amber aurora body gliding beneath the crisp RGB dots (matches Google's silk mist)
     vec3 mistIndigo = vec3(0.38, 0.42, 0.74);
     vec3 mistRoseGold = vec3(0.82, 0.56, 0.38);
     vec3 mistEmerald = vec3(0.26, 0.68, 0.56);
     float mMix = 0.5 + 0.5 * sin(colorPhase * 0.85);
     vec3 auroraBody = mix(mistIndigo, mix(mistEmerald, mistRoseGold, 0.5 + 0.5 * cos(colorPhase * 0.65)), mMix);
     auroraBody = mix(auroraBody, mistIndigo * 0.9, depthCoolMix * depthMode * 0.55);
-    vec3 underVeil = auroraBody * pow(clamp(energy * 0.86, 0.0, 1.0), 1.32) * 0.42;
 
-    vec3 emissive = phosphorDots * 0.96 + underVeil;
-
-    // Sleek soft vignette framing the edges like Google's reference
     vec2 edgeD = min(v_uv, 1.0 - v_uv);
     float vignette = smoothstep(0.0, 0.055, min(edgeD.x, edgeD.y));
-    emissive *= (0.48 + 0.52 * vignette);
+    float frameVignette = 0.48 + 0.52 * vignette;
 
-    fragColor = vec4(clamp(emissive * fadeIn, 0.0, 1.0), clamp(dimAlpha * fadeIn, 0.0, 0.70));
+    // ---- NORMAL WAITING MODE (u_reveal < 0.0) ----
+    if (u_reveal < -0.5) {
+        float dotMask = smoothstep(0.06, 0.28, energy);
+        float dotRadius = mix(0.055, 0.215, smoothstep(0.06, 1.05, energy));
+        float dR = hexDot(g + vec2(0.0, 0.0), dotRadius);
+        float dG = hexDot(g + vec2(0.5, 0.288675), dotRadius);
+        float dB = hexDot(g + vec2(0.0, 0.577350), dotRadius);
+
+        vec3 phosphorDots = (dR * colR + dG * colG + dB * colB) * dotMask * (0.42 + 0.88 * energy);
+        vec3 underVeil = auroraBody * pow(clamp(energy * 0.86, 0.0, 1.0), 1.32) * 0.42;
+        vec3 emissive = (phosphorDots * 0.96 + underVeil) * frameVignette;
+
+        fragColor = vec4(clamp(emissive * fadeIn, 0.0, 1.0), clamp(dimAlpha * fadeIn, 0.0, 0.70));
+        return;
+    }
+
+    // ---- TOP-TO-BOTTOM TURBULENT REVEAL WAVE MODE (u_reveal in [0.0, 1.0]) ----
+    // Above waveFrontY: new AI image underneath is cleanly revealed!
+    // Below waveFrontY: old pre-render image + waiting aurora smoothly wait to be unveiled.
+    float rev = clamp(u_reveal, 0.0, 1.0);
+    float prog = rev * rev * (3.0 - 2.0 * rev); // silky ease-in-out
+    float baseSweepY = mix(1.18, -0.22, prog);
+
+    // Organically curving Northern Lights wave front (undulates with turbulence & object contours)
+    float waveCurve = 0.062 * sin(v_uv.x * 4.6 - t * 2.1 + (turb - 0.5) * 3.0)
+                    + 0.044 * (turb - 0.5)
+                    + 0.032 * (q.y - 0.5)
+                    - 0.026 * smoothPot;
+    float waveFrontY = baseSweepY + waveCurve;
+    float signedY = v_uv.y - waveFrontY; // >0 = above wave (revealed AI result), <0 = below wave (old image)
+
+    // Smooth curtain wipe mask: 1.0 below the descending wave, 0.0 above it
+    float belowMask = 1.0 - smoothstep(-0.042, 0.052, signedY);
+
+    // Dramatic luminous aurora wave crest sweeping across the transition front
+    float frontCore = exp(-pow(signedY * 14.0, 2.0));
+    float trailingTail = exp(-pow(max(signedY, 0.0) * 7.8, 2.0)) * smoothstep(-0.04, 0.03, signedY);
+    float leadingGlow = exp(-pow(min(signedY, 0.0) * 10.0, 2.0)) * smoothstep(0.04, -0.03, signedY);
+    float waveIO = smoothstep(0.0, 0.09, rev) * smoothstep(1.0, 0.85, rev);
+    float revealCrest = (frontCore * 1.40 + trailingTail * 0.82 + leadingGlow * 0.45) * (0.68 + 0.52 * turb) * waveIO;
+
+    // Combine waiting aurora below the wave + sweeping reveal wave crest right across the boundary
+    float combinedEnergy = clamp(energy * belowMask + revealCrest * 1.15, 0.0, 1.55);
+    float dotMask = smoothstep(0.06, 0.26, combinedEnergy);
+    float dotRadius = mix(0.055, 0.218, smoothstep(0.06, 1.08, combinedEnergy));
+    float dR = hexDot(g + vec2(0.0, 0.0), dotRadius);
+    float dG = hexDot(g + vec2(0.5, 0.288675), dotRadius);
+    float dB = hexDot(g + vec2(0.0, 0.577350), dotRadius);
+
+    // Waiting aurora component (only below the descending wave)
+    vec3 waitDots = (dR * colR + dG * colG + dB * colB) * smoothstep(0.06, 0.28, energy) * (0.42 + 0.88 * energy);
+    vec3 waitVeil = auroraBody * pow(clamp(energy * 0.86, 0.0, 1.0), 1.32) * 0.42;
+    vec3 waitEmissive = (waitDots * 0.96 + waitVeil) * frameVignette;
+
+    // Old image underneath the waiting aurora (composited accurately below waveFrontY)
+    vec4 beforeSample = texture(u_before, v_uv);
+    vec3 beforeBase = mix(vec3(0.14), beforeSample.rgb, beforeSample.a);
+    vec3 beforeWithAurora = clamp(beforeBase * (1.0 - dimAlpha) + waitEmissive, 0.0, 1.0);
+
+    // Glowing Northern Lights sweep crest + crisp RGB phosphor sparks unveiling the new AI image
+    vec3 crestWarm = vec3(1.00, 0.76, 0.24);
+    vec3 crestIridescent = mix(auroraBody * 1.25, crestWarm, 0.38 + 0.35 * sin(v_uv.x * 5.0 + colorPhase));
+    vec3 crestDots = (dR * colR + dG * colG + dB * colB) * dotMask * revealCrest * 0.78;
+    vec3 crestRibbon = crestIridescent * pow(clamp(revealCrest * 0.78, 0.0, 1.0), 1.32) * 0.34;
+    vec3 sweepGlow = (crestDots + crestRibbon) * (0.72 + 0.28 * vignette);
+
+    // Premultiplied alpha output:
+    //   belowMask = 1 -> shows 100% beforeWithAurora (hides new image underneath until wave arrives)
+    //   belowMask = 0 -> alpha = 0 -> shows 100% crisp new AI image + fading trailing sweepGlow!
+    vec3 outRgb = beforeWithAurora * belowMask + sweepGlow;
+    float outAlpha = clamp(belowMask, 0.0, 1.0);
+    fragColor = vec4(clamp(outRgb, 0.0, 1.0), outAlpha);
 }
 """
 
@@ -401,8 +456,8 @@ def _compute_dist_out_fast(seed_float, h: int, w: int, radius_fraction: float = 
     return _smooth_blur(dist_out, radius=1, passes=1)
 
 
-def _load_rgba_array_blender_main_thread(image_path: str):
-    """Load an image into a compact <=_FIELD_MAX_DIM bottom-to-top (h, w, 4) float32 sRGB array.
+def _load_rgba_array_blender_main_thread(image_path: str, max_dim: int = _FIELD_MAX_DIM):
+    """Load an image into a bottom-to-top (h, w, 4) float32 sRGB array scaled to <= max_dim.
     Works natively in stock Blender without Pillow.
     """
     import numpy as np
@@ -415,7 +470,7 @@ def _load_rgba_array_blender_main_thread(image_path: str):
                 im = raw.point(lambda x: x * (1.0 / 256.0), "L").convert("RGBA")
             else:
                 im = raw.convert("RGBA")
-            im.thumbnail((_FIELD_MAX_DIM, _FIELD_MAX_DIM), Image.Resampling.BILINEAR)
+            im.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
             return np.asarray(im, dtype=np.float32)[::-1].copy() / 255.0
     except Exception:
         pass
@@ -426,7 +481,7 @@ def _load_rgba_array_blender_main_thread(image_path: str):
         src_w, src_h = int(temp_img.size[0]), int(temp_img.size[1])
         if src_w <= 0 or src_h <= 0:
             return None
-        scale = min(1.0, float(_FIELD_MAX_DIM) / float(max(src_w, src_h)))
+        scale = min(1.0, float(max_dim) / float(max(src_w, src_h)))
         w = max(32, int(round(src_w * scale)))
         h = max(32, int(round(src_h * scale)))
         if (w, h) != (src_w, src_h):
@@ -448,6 +503,20 @@ def _load_rgba_array_blender_main_thread(image_path: str):
     finally:
         if temp_img is not None and temp_img.name in bpy.data.images:
             bpy.data.images.remove(temp_img)
+
+
+def _downsample_rgba_for_field(rgba_hi):
+    """Fast pure-NumPy strided/bilinear downsample of (H, W, 4) to <= _FIELD_MAX_DIM."""
+    import numpy as np
+
+    h, w, _ = rgba_hi.shape
+    if max(h, w) <= _FIELD_MAX_DIM:
+        return rgba_hi
+    scale = float(_FIELD_MAX_DIM) / float(max(h, w))
+    out_w = max(32, int(round(w * scale)))
+    out_h = max(32, int(round(h * scale)))
+    chans = [_bilinear_resize_2d(rgba_hi[:, :, c], out_h, out_w) for c in range(4)]
+    return np.stack(chans, axis=2)
 
 
 def _compute_sobel_edges(lum):
@@ -492,7 +561,6 @@ def _extract_object_mask(rgb, alpha, grad_mag):
     if 0.015 <= coverage <= 0.88:
         return mask
 
-    # Full-frame scene fallback (e.g. dense interior/landscape): focus contour turbulence on salient 3D structures
     edge_norm = np.clip(grad_mag / max(0.15, float(np.percentile(grad_mag, 95))), 0.0, 1.0)
     salience = _smooth_blur(edge_norm, radius=max(4, min(rgb.shape[0], rgb.shape[1]) // 28), passes=2)
     sal_hi = max(0.25, float(np.percentile(salience, 82)))
@@ -500,27 +568,22 @@ def _extract_object_mask(rgb, alpha, grad_mag):
 
 
 def _compute_depth_field_from_rgba(arr) -> Optional[tuple[int, int, object]]:
-    """Build (w, h, contiguous_float32_rgba) 3D depth-volumetric field from a Mist depth image.
-    Blender Mist polarity: 0.0 (black) = closest foreground, 1.0 (white/light) = far background/sky.
-    """
+    """Build (w, h, contiguous_float32_rgba) 3D depth-volumetric field from a Mist depth image."""
     import numpy as np
 
     h, w, _ = arr.shape
     rgb = np.clip(arr[:, :, :3], 0.0, 1.0)
     lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
 
-    # Normalize Mist depth robustly into 3D closeness (1.0 = closest to camera, 0.0 = far mist/sky)
     d_far = float(np.percentile(lum, 98.5))
     d_near = float(np.percentile(lum, 1.5))
     span = max(d_far - d_near, 0.06)
     closeness = np.clip((d_far - lum) / span, 0.0, 1.0).astype(np.float32)
 
-    # Detect 3D depth-discontinuity occlusion contours (strongest where foreground overlaps background)
     depth_grad = _compute_sobel_edges(closeness)
     grad_hi = max(0.16, float(np.percentile(depth_grad, 97)))
     edge = np.clip((depth_grad / grad_hi) * (0.25 + 0.85 * closeness), 0.0, 1.0).astype(np.float32)
 
-    # Closest foreground hero objects drive wake/streamline deflection
     fg_pixels = closeness[closeness > 0.14]
     if fg_pixels.size > 64:
         hero_thresh = max(0.45, min(0.75, float(np.percentile(fg_pixels, 42))))
@@ -530,7 +593,6 @@ def _compute_depth_field_from_rgba(arr) -> Optional[tuple[int, int, object]]:
 
     dist_out = _compute_dist_out_fast(hero_mask, h, w, radius_fraction=0.28)
 
-    # Smooth 3D depth surface field (its gradient gives smooth streamline deflection & 3D relief)
     r_pot = max(5, int(round(min(w, h) * 0.036)))
     smooth_depth = _smooth_blur(closeness, radius=r_pot, passes=2)
 
@@ -554,7 +616,6 @@ def _compute_field_from_rgba(arr, is_depth: bool = False) -> Optional[tuple[int,
     grad_mag = _compute_sobel_edges(lum)
     obj_mask = _extract_object_mask(rgb, alpha, grad_mag)
 
-    # Crisp silhouette outline + subtle internal 3D creases
     mask_p = np.pad(obj_mask, 1, mode="edge")
     mgx = mask_p[1:-1, 2:] - mask_p[1:-1, :-2]
     mgy = mask_p[2:, 1:-1] - mask_p[:-2, 1:-1]
@@ -564,7 +625,6 @@ def _compute_field_from_rgba(arr, is_depth: bool = False) -> Optional[tuple[int,
 
     dist_out = _compute_dist_out_fast(obj_mask, h, w, radius_fraction=0.30)
 
-    # Silky C-infinity smooth potential field (for fluid aerodynamic deflection)
     r_pot = max(9, int(round(min(w, h) * 0.062)))
     smooth_pot = _smooth_blur(obj_mask, radius=r_pot, passes=3)
 
@@ -587,9 +647,11 @@ def _ensure_shader():
     info.push_constant("MAT4", "u_mvp")
     info.push_constant("FLOAT", "u_time")
     info.push_constant("FLOAT", "u_is_depth")
+    info.push_constant("FLOAT", "u_reveal")
     info.push_constant("VEC2", "u_rect_size")
     info.push_constant("VEC2", "u_field_texel")
     info.sampler(0, "FLOAT_2D", "u_field")
+    info.sampler(1, "FLOAT_2D", "u_before")
     info.fragment_out(0, "VEC4", "fragColor")
     info.vertex_source(_VERTEX_SOURCE)
     info.fragment_source(_FRAGMENT_SOURCE)
@@ -599,10 +661,10 @@ def _ensure_shader():
     return shader
 
 
-def _ensure_texture():
-    pending = _state["pending_field"]
-    if pending is not None:
-        w, h, flat_arr = pending
+def _ensure_textures():
+    pending_f = _state["pending_field"]
+    if pending_f is not None:
+        w, h, flat_arr = pending_f
         _state["pending_field"] = None
         _state["tex_size"] = (w, h)
         try:
@@ -610,12 +672,40 @@ def _ensure_texture():
             _state["texture"] = gpu.types.GPUTexture((w, h), format="RGBA16F", data=buf)
         except Exception as exc:
             print(f"[NANO BANANA] RGBA16F texture fallback: {exc}")
-            import numpy as np
-
-            u8 = np.ascontiguousarray(np.clip(flat_arr * 255.0, 0.0, 255.0).astype(np.uint8))
-            buf = gpu.types.Buffer("UBYTE", w * h * 4, u8)
+            buf = gpu.types.Buffer("FLOAT", w * h * 4, flat_arr)
             _state["texture"] = gpu.types.GPUTexture((w, h), format="RGBA8", data=buf)
-    return _state["texture"]
+
+    pending_b = _state["pending_before"]
+    if pending_b is not None:
+        bw, bh, flat_f32 = pending_b
+        _state["pending_before"] = None
+        try:
+            buf_b = gpu.types.Buffer("FLOAT", bw * bh * 4, flat_f32)
+            _state["before_texture"] = gpu.types.GPUTexture((bw, bh), format="RGBA8", data=buf_b)
+        except Exception as exc:
+            print(f"[NANO BANANA] Before texture upload skipped: {exc}")
+            _state["before_texture"] = None
+
+    return _state["texture"], _state["before_texture"]
+
+
+def _matches_target_image(img) -> bool:
+    if img is None:
+        return False
+    if _state["match_render_result"] and getattr(img, "type", "") == "RENDER_RESULT":
+        return True
+    name = getattr(img, "name", "")
+    return bool(name and name in _state["target_image_names"])
+
+
+def _compute_reveal_uniform() -> float:
+    mode = _state["reveal_mode"]
+    if mode == 0:
+        return -1.0
+    if mode == 1:
+        return 0.0
+    elapsed = time.perf_counter() - _state["reveal_start_time"]
+    return max(0.0, min(1.0, elapsed / _REVEAL_DURATION))
 
 
 def _draw_callback():
@@ -634,7 +724,7 @@ def _draw_callback():
         return
 
     img = getattr(space, "image", None)
-    if not img or img.type != "RENDER_RESULT":
+    if not _matches_target_image(img):
         return
 
     region = getattr(context, "region", None)
@@ -644,12 +734,11 @@ def _draw_callback():
         return
 
     try:
-        tex = _ensure_texture()
+        tex, before_tex = _ensure_textures()
         if tex is None:
             return
         shader = _ensure_shader()
 
-        # Exact screen-space bounding rectangle of Render Result (tracks pan & zoom at 60 FPS)
         x0, y0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
         x1, y1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
         rect_w = float(abs(x1 - x0))
@@ -664,15 +753,20 @@ def _draw_callback():
         batch = batch_for_shader(shader, "TRIS", {"pos": verts, "uv": uvs}, indices=indices)
         mvp = gpu.matrix.get_projection_matrix() @ gpu.matrix.get_model_view_matrix()
         tw, th = _state["tex_size"]
+        reveal_val = _compute_reveal_uniform()
+        if reveal_val >= 0.0 and before_tex is None:
+            return
 
         gpu.state.blend_set("ALPHA_PREMULT")
         shader.bind()
         shader.uniform_float("u_mvp", mvp)
         shader.uniform_float("u_time", float(time.perf_counter() - _state["start_time"]))
         shader.uniform_float("u_is_depth", 1.0 if _state["is_depth"] else 0.0)
+        shader.uniform_float("u_reveal", reveal_val)
         shader.uniform_float("u_rect_size", (rect_w, rect_h))
         shader.uniform_float("u_field_texel", (1.0 / max(1.0, float(tw)), 1.0 / max(1.0, float(th))))
         shader.uniform_sampler("u_field", tex)
+        shader.uniform_sampler("u_before", before_tex if before_tex is not None else tex)
         batch.draw(shader)
         gpu.state.blend_set("NONE")
     except Exception as exc:
@@ -691,18 +785,58 @@ def _tag_image_editors_redraw():
         pass
 
 
+def _deactivate_now_main_thread():
+    _state["active"] = False
+    _state["reveal_mode"] = 0
+    _state["pending_field"] = None
+    _state["pending_before"] = None
+    _state["texture"] = None
+    _state["before_texture"] = None
+    _state["target_image_names"] = set()
+    if _state["draw_handler"] is not None:
+        try:
+            bpy.types.SpaceImageEditor.draw_handler_remove(_state["draw_handler"], "WINDOW")
+        except Exception:
+            pass
+        _state["draw_handler"] = None
+    _tag_image_editors_redraw()
+
+
 def _redraw_timer():
     if not _state["active"]:
         _state["timer_registered"] = False
         return None
+
+    mode = _state["reveal_mode"]
+    now = time.perf_counter()
+    if mode == 1 and (now - _state["hold_start_time"]) > _HOLD_TIMEOUT_SECONDS:
+        _deactivate_now_main_thread()
+        _state["timer_registered"] = False
+        return None
+    if mode == 2 and (now - _state["reveal_start_time"]) >= _REVEAL_DURATION + 0.04:
+        _deactivate_now_main_thread()
+        _state["timer_registered"] = False
+        return None
+
     _tag_image_editors_redraw()
     return _FPS_INTERVAL
 
 
-def _activate_on_main_thread(field, is_depth: bool = False) -> None:
+def _activate_on_main_thread(
+    field,
+    before_payload,
+    is_depth: bool = False,
+    target_image_names: Optional[set[str]] = None,
+    match_render_result: bool = True,
+) -> None:
     _state["pending_field"] = field
+    _state["pending_before"] = before_payload
     _state["texture"] = None
+    _state["before_texture"] = None
     _state["is_depth"] = bool(is_depth)
+    _state["match_render_result"] = bool(match_render_result)
+    _state["target_image_names"] = set(target_image_names or set())
+    _state["reveal_mode"] = 0
     _state["start_time"] = time.perf_counter()
     _state["active"] = True
 
@@ -716,61 +850,113 @@ def _activate_on_main_thread(field, is_depth: bool = False) -> None:
     _tag_image_editors_redraw()
 
 
-def start_overlay_main_thread(image_path: str, is_depth: bool = False) -> None:
-    """Call directly on Blender's main thread (e.g. right before triggering F12)."""
+def is_animation_enabled() -> bool:
+    """Read user toggle from Nanode Add-on Preferences (default True)."""
+    try:
+        prefs = bpy.context.preferences.addons.get(__package__)
+        if prefs and hasattr(prefs, "preferences"):
+            return bool(getattr(prefs.preferences, "enable_render_animation", True))
+    except Exception:
+        pass
+    return True
+
+
+def start_overlay_main_thread(
+    image_path: str,
+    is_depth: bool = False,
+    target_image_names: Optional[set[str]] = None,
+    match_render_result: bool = True,
+) -> None:
+    """Call on Blender's main thread when starting F12 render or Image Editor AI edit."""
+    if not is_animation_enabled():
+        return
     if not image_path or not os.path.isfile(image_path):
         return
     try:
-        rgba = _load_rgba_array_blender_main_thread(image_path)
-        if rgba is None:
+        import numpy as np
+
+        rgba_hi = _load_rgba_array_blender_main_thread(image_path, max_dim=_BEFORE_MAX_DIM)
+        if rgba_hi is None:
             return
-        field = _compute_field_from_rgba(rgba, is_depth=is_depth)
+        bh, bw, _ = rgba_hi.shape
+        before_f32 = np.ascontiguousarray(np.clip(rgba_hi, 0.0, 1.0).ravel(), dtype=np.float32)
+
+        rgba_field = _downsample_rgba_for_field(rgba_hi)
+        field = _compute_field_from_rgba(rgba_field, is_depth=is_depth)
         if field is None:
             return
-        _activate_on_main_thread(field, is_depth=is_depth)
+
+        _activate_on_main_thread(
+            field,
+            (bw, bh, before_f32),
+            is_depth=is_depth,
+            target_image_names=target_image_names,
+            match_render_result=match_render_result,
+        )
     except Exception as exc:
         print(f"[NANO BANANA] Could not start GPU render overlay: {exc}")
 
 
-def stop_overlay() -> None:
-    """Deactivate GPU overlay immediately (safe from render or main thread)."""
-    _state["active"] = False
-    _state["pending_field"] = None
+def hold_before_frame() -> None:
+    """Seamlessly pin the before-image + aurora on top while swapping the underlying image datablock."""
+    if not _state["active"]:
+        return
+    _state["hold_start_time"] = time.perf_counter()
+    _state["reveal_mode"] = 1
 
-    def _deactivate_main_thread():
-        _state["active"] = False
-        _state["pending_field"] = None
-        _state["texture"] = None
-        if _state["draw_handler"] is not None:
-            try:
-                bpy.types.SpaceImageEditor.draw_handler_remove(_state["draw_handler"], "WINDOW")
-            except Exception:
-                pass
-            _state["draw_handler"] = None
+
+def trigger_reveal_transition(
+    target_image_names: Optional[set[str]] = None,
+    match_render_result: bool = False,
+) -> None:
+    """Launch the smooth top-to-bottom turbulent Northern Lights reveal wave over the new AI image."""
+    if not _state["active"]:
+        return
+
+    def _begin_reveal():
+        if not _state["active"]:
+            return
+        if target_image_names:
+            _state["target_image_names"] = set(target_image_names)
+        _state["match_render_result"] = bool(match_render_result)
+        _state["reveal_start_time"] = time.perf_counter()
+        _state["reveal_mode"] = 2
+        if not _state["timer_registered"]:
+            _state["timer_registered"] = True
+            bpy.app.timers.register(_redraw_timer, first_interval=0.0)
         _tag_image_editors_redraw()
+
+    import threading
+
+    if threading.current_thread() is threading.main_thread():
+        _begin_reveal()
+    else:
+        from . import threading_utils
+
+        threading_utils.execute_in_main_thread(_begin_reveal)
+
+
+def stop_overlay() -> None:
+    """Immediately deactivate GPU overlay and release textures (safe from any thread)."""
+    _state["active"] = False
+    _state["reveal_mode"] = 0
+    _state["pending_field"] = None
+    _state["pending_before"] = None
 
     try:
         import threading
 
         if threading.current_thread() is threading.main_thread():
-            _deactivate_main_thread()
+            _deactivate_now_main_thread()
         else:
             from . import threading_utils
 
-            threading_utils.execute_in_main_thread(_deactivate_main_thread)
+            threading_utils.execute_in_main_thread(_deactivate_now_main_thread)
     except Exception:
         _state["active"] = False
 
 
 def cleanup() -> None:
     """Full teardown on add-on unregister."""
-    _state["active"] = False
-    _state["pending_field"] = None
-    _state["texture"] = None
     _state["shader"] = None
-    if _state["draw_handler"] is not None:
-        try:
-            bpy.types.SpaceImageEditor.draw_handler_remove(_state["draw_handler"], "WINDOW")
-        except Exception:
-            pass
-        _state["draw_handler"] = None
+    _deactivate_now_main_thread()

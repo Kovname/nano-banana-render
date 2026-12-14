@@ -481,7 +481,12 @@ class BananaOTRender(bpy.types.Operator):
         pre_hwnds = set(_list_process_visible_hwnds_win32().keys())
         enable_anim = bool(getattr(prefs.preferences, "enable_render_animation", True)) if prefs else True
         if enable_anim:
-            render_overlay.start_overlay_main_thread(path, is_depth=(props.render_mode == 'DEPTH'))
+            render_overlay.start_overlay_main_thread(
+                path,
+                is_depth=(props.render_mode == 'DEPTH'),
+                target_image_names={"Render Result"},
+                match_render_result=True,
+            )
         try:
             render_res = bpy.ops.render.render('INVOKE_DEFAULT')
         except Exception:
@@ -686,6 +691,7 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
         worker_thread = threading.Thread(target=_api_worker, daemon=True)
         worker_thread.start()
 
+        succeeded = False
         try:
             while not worker_state["done"]:
                 if self.test_break():
@@ -707,6 +713,9 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 raise worker_state["error"]
 
             image_data = worker_state["image_data"]
+            if image_data and len(image_data) >= 100 and not self.test_break():
+                succeeded = True
+                render_overlay.hold_before_frame()
             if not is_direct_key and worker_state["new_balance"] is not None:
                 gen_id = worker_state["generation_id"]
                 new_balance = worker_state["new_balance"]
@@ -760,7 +769,8 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 self.report({'ERROR'}, f"AI generation failed: {str(e)}")
             return
         finally:
-            render_overlay.stop_overlay()
+            if not succeeded:
+                render_overlay.stop_overlay()
             if reference_path:
                 try:
                     os.unlink(reference_path)
@@ -773,11 +783,13 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 pass
 
         if self.test_break():
+            render_overlay.stop_overlay()
             self.end_result(result, cancel=True)
             return
 
         # --- Validate image data ---
         if not image_data or len(image_data) < 100:
+            render_overlay.stop_overlay()
             self.end_result(result, cancel=True)
             self.report({'ERROR'}, f"AI returned empty or invalid image ({len(image_data) if image_data else 0} bytes)")
             return
@@ -1940,6 +1952,12 @@ def _finalize_render_in_main_thread(image_data: bytes, prompt: str, scene, elaps
                         if space.type == 'IMAGE_EDITOR' and is_rr:
                             _swap_image_preserving_rect(window, area, space, ai_img)
                 area.tag_redraw()
+        render_overlay.trigger_reveal_transition(
+            target_image_names={ai_img.name, "Render Result"},
+            match_render_result=True,
+        )
+    else:
+        render_overlay.stop_overlay()
 
 
 def _save_render_to_history(image_data: bytes, user_prompt: str, scene):
