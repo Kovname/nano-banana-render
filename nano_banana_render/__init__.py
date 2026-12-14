@@ -1,8 +1,10 @@
+ADDON_VERSION = (2, 9, 0)
+
 bl_info = {
     "name": "Nanode AI Render Engine",
     "blender": (4, 5, 0),  # Minimum version, supports up to 5.0+
     "category": "Render", 
-    "version": (2, 9, 0),
+    "version": ADDON_VERSION,
     "author": "Kovname",
     "description": "Generative Pipeline for Blender",
     "location": "Render Properties, Image Editor, and Nanode N-panel",
@@ -337,7 +339,7 @@ def register():
     # Auto-Updater
     bpy.types.WindowManager.nanode_update_version = StringProperty(default="")
     import threading
-    t = threading.Thread(target=updater.check_updates_in_background, args=(bl_info["version"], BUILD_NUMBER), daemon=True)
+    t = threading.Thread(target=updater.check_updates_in_background, args=(ADDON_VERSION, BUILD_NUMBER), daemon=True)
     t.start()
     if not bpy.app.timers.is_registered(updater.update_poll_timer):
         bpy.app.timers.register(updater.update_poll_timer, first_interval=3.0)

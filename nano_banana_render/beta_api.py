@@ -65,12 +65,12 @@ def _get_addon_versions() -> tuple[str, str]:
     blender_version = bpy.app.version_string
     addon_version = "unknown"
     try:
-        import addon_utils
-        for mod in addon_utils.modules():
-            if mod.__name__ == "nano_banana_render":
-                vers = mod.bl_info.get("version", (0, 0, 0))
-                addon_version = ".".join(str(v) for v in vers)
-                break
+        import sys
+        pkg = sys.modules.get(__package__)
+        vers = getattr(pkg, "ADDON_VERSION", None)
+        if not vers:
+            vers = (getattr(pkg, "bl_info", None) or {}).get("version", (0, 0, 0))
+        addon_version = ".".join(str(v) for v in vers)
     except Exception:
         pass
     return blender_version, addon_version
