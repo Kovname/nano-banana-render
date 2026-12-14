@@ -131,13 +131,16 @@ def _maximize_render_window_win32(pre_hwnds: set[int]) -> bool:
     return False
 
 
-def _fit_render_result_in_editors() -> bool:
-    """Fit Render Result cleanly into every Image Editor currently displaying it."""
+def _fit_render_result_in_editors() -> tuple[bool, tuple[int, int]]:
+    """Fit Render Result cleanly into every Image Editor currently displaying it.
+    Returns (fitted, (region_w, region_h)).
+    """
     fitted = False
+    last_reg_size = (0, 0)
     try:
         wm = bpy.context.window_manager
         if not wm:
-            return False
+            return False, last_reg_size
         for win in wm.windows:
             for area in win.screen.areas:
                 if area.type != 'IMAGE_EDITOR':
@@ -149,22 +152,31 @@ def _fit_render_result_in_editors() -> bool:
                 region = next((r for r in area.regions if r.type == 'WINDOW'), None)
                 if not region or region.width < 16 or region.height < 16:
                     continue
-                with bpy.context.temp_override(window=win, screen=win.screen, area=area, region=region):
-                    bpy.ops.image.view_all(fit_view=True)
+                # Never pass screen=win.screen here: Blender 5.2 forbids overriding temporary Render screens!
+                with bpy.context.temp_override(window=win, area=area, region=region):
+                    res = bpy.ops.image.view_all(fit_view=True)
+                if 'FINISHED' in res:
+                    fitted = True
+                    last_reg_size = (int(region.width), int(region.height))
                 area.tag_redraw()
-                fitted = True
     except Exception as exc:
         print(f"[NANO BANANA] Auto-fit render view skipped: {exc}")
-    return fitted
+    return fitted, last_reg_size
 
 
 def _schedule_maximize_and_fit_render_window(pre_hwnds: set[int]) -> None:
     """Maximize newly opened Render Window and fit Render Result neatly on screen once dimensions settle."""
-    state = {"maximized": False, "wait_after_max": 0, "ticks": 0}
+    state = {
+        "maximized": False,
+        "wait_after_max": 0,
+        "fitted_size": None,
+        "confirm_ticks": 0,
+        "ticks": 0,
+    }
 
     def _tick():
         state["ticks"] += 1
-        if state["ticks"] > 45:
+        if state["ticks"] > 50:
             return None
 
         if not state["maximized"]:
@@ -172,7 +184,7 @@ def _schedule_maximize_and_fit_render_window(pre_hwnds: set[int]) -> None:
                 state["maximized"] = True
                 state["wait_after_max"] = 2
                 return 0.05
-            if state["ticks"] >= 4:
+            if state["ticks"] >= 5:
                 state["maximized"] = True
 
         if state["wait_after_max"] > 0:
@@ -182,9 +194,20 @@ def _schedule_maximize_and_fit_render_window(pre_hwnds: set[int]) -> None:
         if not _render_view_state["result_ready"] and state["ticks"] < 25:
             return 0.04
 
-        if _fit_render_result_in_editors():
-            return None
-        return 0.05
+        fitted, reg_size = _fit_render_result_in_editors()
+        if not fitted:
+            return 0.05
+
+        # Re-fit once if the OS window finished maximizing right after our first fit
+        if state["fitted_size"] is None:
+            state["fitted_size"] = reg_size
+            state["confirm_ticks"] = 1
+            return 0.08
+        if reg_size != state["fitted_size"] and state["confirm_ticks"] < 3:
+            state["fitted_size"] = reg_size
+            state["confirm_ticks"] += 1
+            return 0.08
+        return None
 
     bpy.app.timers.register(_tick, first_interval=0.02)
 
@@ -215,36 +238,42 @@ def _swap_image_preserving_rect(win, area, space, ai_img) -> None:
     new_h = int(ai_img.size[1]) if len(ai_img.size) >= 2 else 0
 
     try:
-        with bpy.context.temp_override(window=win, screen=win.screen, area=area, region=region):
+        # Never pass screen=win.screen: Blender 5.2 forbids overriding temporary Render screens!
+        with bpy.context.temp_override(window=win, area=area, region=region):
             if old_rect is None or new_w <= 0 or new_h <= 0:
                 bpy.ops.image.view_all(fit_view=True)
+                area.tag_redraw()
                 return
 
             old_cx, old_cy, old_sw, old_sh = old_rect
             target_ratio = min(old_sw / float(new_w), old_sh / float(new_h))
             target_ratio = max(0.01, min(64.0, target_ratio))
             bpy.ops.image.view_zoom_ratio(ratio=target_ratio)
+        area.tag_redraw()
 
-            nx0, ny0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
-            nx1, ny1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
-            new_cx = 0.5 * (float(nx0) + float(nx1))
-            new_cy = 0.5 * (float(ny0) + float(ny1))
-            new_sw = max(1.0, abs(float(nx1) - float(nx0)))
-            new_sh = max(1.0, abs(float(ny1) - float(ny0)))
+        # Optional 1-tick center alignment check after view2d redraws (preserves manual pan offsets too)
+        def _align_center_after_redraw():
+            try:
+                if space.image != ai_img:
+                    return None
+                nx0, ny0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
+                nx1, ny1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
+                new_cx = 0.5 * (float(nx0) + float(nx1))
+                new_cy = 0.5 * (float(ny0) + float(ny1))
+                new_sw = max(1.0, abs(float(nx1) - float(nx0)))
+                new_sh = max(1.0, abs(float(ny1) - float(ny0)))
+                err_before = abs(new_cx - old_cx) + abs(new_cy - old_cy)
+                if err_before > 2.0:
+                    dx_norm = (new_cx - old_cx) / new_sw
+                    dy_norm = (new_cy - old_cy) / new_sh
+                    with bpy.context.temp_override(window=win, area=area, region=region):
+                        bpy.ops.image.view_pan(offset=(dx_norm, dy_norm))
+                    area.tag_redraw()
+            except Exception:
+                pass
+            return None
 
-            err_before = abs(new_cx - old_cx) + abs(new_cy - old_cy)
-            if err_before > 1.0:
-                dx_norm = (new_cx - old_cx) / new_sw
-                dy_norm = (new_cy - old_cy) / new_sh
-                bpy.ops.image.view_pan(offset=(dx_norm, dy_norm))
-
-                cx0, cy0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
-                cx1, cy1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
-                err_after = abs(0.5 * (float(cx0) + float(cx1)) - old_cx) + abs(
-                    0.5 * (float(cy0) + float(cy1)) - old_cy
-                )
-                if err_after > err_before:
-                    bpy.ops.image.view_pan(offset=(-2.0 * dx_norm, -2.0 * dy_norm))
+        bpy.app.timers.register(_align_center_after_redraw, first_interval=0.02)
     except Exception as exc:
         print(f"[NANO BANANA] Preserve image rect fallback: {exc}")
 
