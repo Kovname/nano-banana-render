@@ -1,4 +1,4 @@
-ADDON_VERSION = (2, 9, 0)
+ADDON_VERSION = (2, 9, 5)
 
 bl_info = {
     "name": "Nanode AI Render Engine",
@@ -14,7 +14,7 @@ bl_info = {
 
 # Build number — increment this for hotfix releases without changing bl_info["version"].
 # The updater checks both version AND build number, so users get prompted even for same-version fixes.
-BUILD_NUMBER = 18
+BUILD_NUMBER = 19
 # Blender version compatibility helpers
 def get_blender_version():
     """Get Blender version as tuple (major, minor, patch)"""

@@ -8,32 +8,76 @@
 [Documentation](https://nanode.tech/docs/#installation) |
 [Download](https://github.com/Kovname/nano-banana-render/releases) |
 [Pricing](https://nanode.tech/pricing) |
+[Discussions](https://github.com/Kovname/nano-banana-render/discussions) |
 [Issues](https://github.com/Kovname/nano-banana-render/issues)
 
-[![Version](https://img.shields.io/badge/version-2.9.0-ffc400?style=flat-square)](https://github.com/Kovname/nano-banana-render/releases)
+[![Version](https://img.shields.io/badge/version-2.9.5-ffc400?style=flat-square)](https://github.com/Kovname/nano-banana-render/releases)
 [![Nano Banana 3](https://img.shields.io/badge/Nano%20Banana%203-8K%20%2B%20RGBA%20Alpha-ffc400?style=flat-square)](https://nanode.tech/docs/#image-rendering)
 [![Gemini Omni 1.2](https://img.shields.io/badge/Gemini%20Omni-1.2%20Flash-4285f4?style=flat-square&logo=google&logoColor=white)](https://nanode.tech/docs/#omni-engine)
-[![Blender](https://img.shields.io/badge/Blender-4.5%20%7C%205.0-f5792a?style=flat-square&logo=blender&logoColor=white)](https://www.blender.org/)
+[![Blender](https://img.shields.io/badge/Blender-4.5%20%E2%80%93%205.2-f5792a?style=flat-square&logo=blender&logoColor=white)](https://www.blender.org/)
 [![License](https://img.shields.io/badge/license-GPL--3.0-2ea44f?style=flat-square)](LICENSE)
 [![Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=Kovname_nano-banana-render&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=Kovname_nano-banana-render)
 
 </div>
 
-> **Nano Banana 3 is now in Nanode!**
-> Version **2.9.0** brings Google's flagship **`gemini-nano-banana-3`** directly into Blender with **native transparent PNG alpha**, **8K output**, **direct AI upscaling**, and **one-click background removal** — alongside **`gemini-omni-1.2-flash`** as the single unified video engine.
+> **Nanode v2.9.5 is live!**
+> Brings a real-time **60 FPS GPU render & reveal effect** (toggleable in Preferences), **1:1 OCIO color-managed `Render Result`** matching `AgX`/`Filmic`, **zero-jump full-screen render window swapping**, **Blender 5.2 Extension support**, and major **backend security & reliability upgrades** — built on Google's **`gemini-nano-banana-3`** (`8K` + native RGBA alpha) and **`gemini-omni-1.2-flash`**.
 
-Nanode turns Blender blockouts, Eevee renders, animation guides, and reference images into finished AI-assisted images and videos. It runs as native Blender render engines and editor panels, so generated renders, RGBA cutouts, textures, and video strips stay right inside your scene, Render History, Image Editor, and Video Sequencer.
+Nanode turns Blender blockouts, Mist depth maps, Eevee renders, hand-painted lighting masks, and animation guides into finished AI-assisted images and videos. It runs as native Blender render engines and editor panels, so generated renders, RGBA cutouts, textures, and video strips stay right inside your scene, Render History, Image Editor, and Video Sequencer.
 
 ---
 
-## What's New in 2.9 — Nano Banana 3 & Omni 1.2
+## Full Render Cycle Showcase (v2.9.5)
 
-- **Nano Banana 3 (`gemini-nano-banana-3`) is live and set as default** across Nano Banana Render Engine, Nanode AI Editor, and AI Texturing.
-- **Native Alpha Transparency (RGBA PNG)** — render 3D objects onto true transparent backgrounds directly from Blender. Choose `Background: Transparent (RGBA)` in Render Mode or Image Editor (or simply enable Blender's native `Film > Transparent` in Eevee mode). Alpha is preserved end-to-end across viewport capture, F12 Render Result, packed Blender images, and Render History.
-- **8K Cinema Resolution (`8192px`)** — Nano Banana 3 unlocks `1K`, `2K`, `4K`, and **`8K`** output directly from your Blender camera aspect ratio.
-- **One-Click Direct Upscale (`2K / 4K / 8K`)** — iterate fast and cheap at `1K`, then click **Direct Upscale** in Nanode AI Editor to upsample with Nano Banana 3's native `UPSCALE` task while preserving exact composition, lighting, alpha, and aspect ratio.
-- **One-Click Subject Cutout (`Remove Background (Alpha)`)** — segment any render or photo in Blender's Image Editor onto a clean transparent RGBA background with crisp edges.
-- **Unified Video Engine: Gemini Omni 1.2 Flash (`gemini-omni-1.2-flash`)** — replaces all legacy video models (Veo and older Omni previews) with a single current model across Omni Engine, AI Video Director, and AI Video Editor (`720p`, `4s / 6s / 8s / 10s`, `16:9` & `9:16`, with synchronized audio).
+Live captures of Nanode's real-time 60 FPS GPU shader & top-to-bottom reveal wave turning raw Blender passes into final renders. Click any animation to open the full-resolution MP4 video.
+
+<table>
+  <tr>
+    <th width="33%">1. Mist Depth → Photoreal Cinema</th>
+    <th width="33%">2. Image Editor Mask Relight</th>
+    <th width="33%">3. Eevee Draft → Commercial Shot</th>
+  </tr>
+  <tr>
+    <td><a href="docs/videos/demo-depth.mp4"><img src="docs/videos/demo-depth.webp" alt="Mist depth map transforming into photoreal medieval battle render"></a></td>
+    <td><a href="docs/videos/demo-inpaint.mp4"><img src="docs/videos/demo-inpaint.webp" alt="Painted red and blue lighting guide transforming into dramatic studio render"></a></td>
+    <td><a href="docs/videos/demo-eevee.mp4"><img src="docs/videos/demo-eevee.webp" alt="Raw Eevee product draft transforming into sunlit photoreal studio render"></a></td>
+  </tr>
+  <tr>
+    <td>3D depth-aware GPU aurora wraps around foreground geometry and sweeps away to unveil the finished cinema render.</td>
+    <td>Rough red &amp; blue lighting strokes painted directly in Blender's Image Editor become volumetric studio spotlights.</td>
+    <td>Flat Eevee viewport product shot flows seamlessly into sunlit botanical lighting while keeping every capsule locked.</td>
+  </tr>
+</table>
+
+---
+
+## What's New in 2.9.5
+
+### Real-Time 60 FPS GPU Render Effect & Smooth Reveal (Optional)
+- **Turbulent Northern Lights GPU Shader**: runs natively on Blender's GPU (`OpenGL / Vulkan / Metal`) at 60 FPS (<0.12 ms/frame, ~0% CPU wait load) across both the **F12 Render Window** and **Image Editor** (Inpaint, Smart Points, Upscale, Remove Background, Style Transfer).
+- **Contour-Aware & 3D Depth-Aware**: flows organically around solid 3D silhouettes without obscuring your model in Eevee/Editor mode, and reacts to true 3D camera proximity, occlusion edges, and relief in **Depth Map (Mist)** mode.
+- **Top-to-Bottom Reveal Transition**: when AI finishes, a glowing turbulent wave glides smoothly from top to bottom to unveil the finished result with zero flicker.
+- **Easy Toggle in Preferences**: don't want the animation or prefer minimal GPU usage? Disable **Render Preview Animation (60 FPS GPU)** anytime in `Edit → Preferences → Add-ons → Nanode AI Render Engine → Interface & Performance`.
+
+### Viewport, Color Management & UX Fixes
+- **1:1 OCIO Color Matching in `Render Result`**: uses Blender's built-in `PyOpenColorIO` inverse Display/View transform (`AgX`, `Filmic`, `Standard`, plus active `Look`, `Exposure`, and `Gamma`) so `Render Result` matches `Nano Banana Render` and saved PNGs with zero contrast washout.
+- **Auto-Maximized Render Window & Zero-Jump Swap**: F12 automatically opens the Render Window maximized, fits the full frame cleanly in view, displays a single native Blender render timer, and swaps `Render Result` to 2K/4K/8K AI outputs in the exact same screen rectangle with zero zoom jump.
+- **Blender 4.5–5.2 Extension Ready**: full compatibility with Blender's native Extension system (`blender_manifest.toml`), package-safe preference lookups, and clean add-on reloads.
+
+### Backend, Security & Stability Upgrades
+- **Hardened Cloud Backend**: upgraded server infrastructure with signed media access, atomic credit reservation & automatic failure refunds, tightened OAuth & webhook verification, brute-force protection, pinned SHA-256 locked dependencies, and faster cached asset pipelines.
+- **Bug Fixes & Code Quality**: fixed zip-slip updater edge cases, Blender 5.2 context-override errors on temporary render screens, double-gamma washout, and cleaned static analysis issues across the codebase (**SonarCloud Quality Gate: Passed**, `0` Security & `0` Reliability issues).
+
+---
+
+## Core Capabilities (2.9.x — Nano Banana 3 & Omni 1.2)
+
+- **Nano Banana 3 (`gemini-nano-banana-3`) is default** across Nano Banana Render Engine, Nanode AI Editor, and AI Texturing.
+- **Native Alpha Transparency (RGBA PNG)** — render 3D objects onto true transparent backgrounds directly from Blender (`Background: Transparent (RGBA)` or Blender's native `Film > Transparent` in Eevee mode). Alpha is preserved end-to-end across viewport capture, F12 Render Result, packed Blender images, and Render History.
+- **8K Cinema Resolution (`8192px`)** — supports `1K`, `2K`, `4K`, and **`8K`** output directly from your Blender camera aspect ratio.
+- **One-Click Direct Upscale (`2K / 4K / 8K`)** — iterate fast at `1K`, then upsample natively with Nano Banana 3's `UPSCALE` task while preserving composition, lighting, alpha, and aspect ratio.
+- **One-Click Subject Cutout (`Remove Background (Alpha)`)** — segment any render or photo in Blender's Image Editor onto a clean transparent RGBA background.
+- **Unified Video Engine: Gemini Omni 1.2 Flash (`gemini-omni-1.2-flash`)** — camera-guided `720p` video generation (`4s / 6s / 8s / 10s`, `16:9` & `9:16`, with synchronized audio) across Omni Engine, AI Video Director, and AI Video Editor.
 
 ---
 
@@ -58,7 +102,7 @@ Nanode turns Blender blockouts, Eevee renders, animation guides, and reference i
 
 ---
 
-## Video Examples
+## Video Examples (Omni 1.2 Flash)
 
 Click a preview to open the full video.
 
@@ -138,19 +182,7 @@ Installation, authentication, Nano Banana 3 alpha & 8K workflows, Omni 1.2 video
 
 ---
 
-## Image Examples
-
-### Depth to render
-
-| Depth input | Result |
-| :---: | :---: |
-| <img src="docs/images/depth_input.png" alt="Depth input" height="300"> | <img src="docs/images/depth_result.png" alt="Generated render" height="300"> |
-
-### Eevee enhancement
-
-| Eevee draft | Result |
-| :---: | :---: |
-| <img src="docs/images/reg_render.png" alt="Eevee draft" height="300"> | <img src="docs/images/reg_prompt_result.png" alt="Enhanced result" height="300"> |
+## More Image Examples
 
 ### Style-guided image rendering
 
@@ -176,8 +208,8 @@ Installation, authentication, Nano Banana 3 alpha & 8K workflows, Omni 1.2 video
 
 - New Nanode accounts receive **100 starter credits** after Google login.
 - Exact credit cost is displayed before every image, upscale, cutout, and video job.
-- Video credits are reserved once per unique request and automatically refunded on API or safety failure.
-- **Personal Google API Key mode** (`AQ...` and `AIza...`) bypasses Nanode credits completely.
+- Credits are reserved atomically per unique request and automatically refunded on API or safety failure.
+- **Personal Google API Key mode (BYOK)** (`AQ...` and `AIza...`) bypasses Nanode credits completely.
 
 Current credit packages are listed at [nanode.tech/pricing](https://nanode.tech/pricing).
 
@@ -191,6 +223,7 @@ Nanode is supported by the **Google Cloud for Startups** program. Its cloud cred
 
 ## Feedback and Support
 
+- [Join GitHub Discussions](https://github.com/Kovname/nano-banana-render/discussions)
 - [Open a GitHub issue](https://github.com/Kovname/nano-banana-render/issues)
 - Use the in-addon feedback controls
 - Email [contact@nanode.tech](mailto:contact@nanode.tech)
@@ -201,7 +234,7 @@ Nanode AI Render Engine is open-source software licensed under [GPL-3.0](LICENSE
 
 <div align="center">
 
-Built by [Kovname](https://github.com/Kovname)
+Built by [Vladyslav Kutsyi (Kovname)](https://github.com/Kovname)
 
 [Star](https://github.com/Kovname/nano-banana-render) |
 [Download](https://github.com/Kovname/nano-banana-render/releases) |
