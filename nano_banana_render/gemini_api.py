@@ -24,6 +24,10 @@ except ImportError:
     requests = None
 
 
+MIME_JSON = "application/json"
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+
+
 def _post_json_rest(url: str, headers: dict, payload: dict, timeout: int = 300) -> tuple[int, dict, str]:
     """POST JSON using requests if installed, else stdlib urllib.request."""
     if requests is not None:
@@ -294,7 +298,7 @@ def _omni_rest_request(api_key: str, endpoint: str, payload: dict, timeout: int 
     request = urllib.request.Request(
         f"https://generativelanguage.googleapis.com/v1beta/{endpoint}?{query}",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "X-Goog-Api-Client": "nanode-blender-addon"},
+        headers={"Content-Type": MIME_JSON, "X-Goog-Api-Client": "nanode-blender-addon"},
         method="POST",
     )
     try:
@@ -319,7 +323,7 @@ def _upload_omni_file_rest(api_key: str, video_path: str) -> dict:
         f"https://generativelanguage.googleapis.com/upload/v1beta/files?{query}",
         data=json.dumps({"file": {"display_name": os.path.basename(video_path)}}).encode("utf-8"),
         headers={
-            "Content-Type": "application/json",
+            "Content-Type": MIME_JSON,
             "X-Goog-Upload-Protocol": "resumable",
             "X-Goog-Upload-Command": "start",
             "X-Goog-Upload-Header-Content-Length": str(size),
@@ -517,7 +521,7 @@ class GeminiAPI:
     
     def _setup_rest_fallback(self):
         """Setup REST API fallback"""
-        self.base_url = "https://generativelanguage.googleapis.com/v1beta"
+        self.base_url = GEMINI_API_BASE
         self.model = f"models/{self._model_name}"
         
     def _supports_nb3_image_config(self) -> bool:
@@ -887,7 +891,7 @@ class GeminiAPI:
                 req = urllib_request.Request(
                     "https://api.nanode.tech/api/log_direct",
                     data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": MIME_JSON},
                     method="POST"
                 )
                 
@@ -1019,7 +1023,7 @@ class GeminiAPI:
             )
             full_prompt += f"\n\nCRITICAL OUTPUT SETTING: Generate image EXACTLY at {width}x{height} pixels."
             
-            base_url = getattr(self, "base_url", "https://generativelanguage.googleapis.com/v1beta")
+            base_url = getattr(self, "base_url", GEMINI_API_BASE)
             rest_model = f"models/{self._model_name}"
             url = f"{base_url}/{rest_model}:generateContent?key={self.api_key}"
             headers = {'Content-Type': 'application/json', 'X-Goog-Api-Client': 'python-blender-addon'}
@@ -1251,7 +1255,7 @@ class GeminiAPI:
             payload["generation_config"] = {"image_config": {"task": "upscale"}}
 
         url = f"{self.base_url}/interactions?key={self.api_key}"
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": MIME_JSON}
         print(f"[GEMINI] Calling Interactions API for {self._model_name} (response_format={response_format}, task={task_norm or 'default'})...")
         status_code, _, resp_text = _post_json_rest(url, headers, payload, timeout=300)
         if status_code != 200:
@@ -1872,7 +1876,7 @@ class GeminiAPI:
                 print("[GEMINI] Mask image added")
             
             # Make REST request
-            base_url = getattr(self, "base_url", "https://generativelanguage.googleapis.com/v1beta")
+            base_url = getattr(self, "base_url", GEMINI_API_BASE)
             rest_model = f"models/{self._model_name}"
             url = f"{base_url}/{rest_model}:generateContent?key={self.api_key}"
             headers = {

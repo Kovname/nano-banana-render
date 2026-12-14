@@ -266,7 +266,7 @@ def _nanode_load_post(_dummy):
             continue
         props = scene.gemini_render
         props.is_rendering = False
-        if props.status_text.startswith("Starting") or props.status_text.startswith("Rendering"):
+        if props.status_text.startswith(("Starting", "Rendering")):
             props.status_text = "Ready"
 
     for window in bpy.context.window_manager.windows:

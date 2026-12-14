@@ -4,6 +4,10 @@ import bpy
 
 OP_RATE_GEN = "banana.rate_generation"
 OP_TOGGLE_FEEDBACK = "banana.toggle_feedback"
+OP_GOOGLE_LOGIN = "banana.google_login"
+OP_REFRESH_BALANCE = "banana.refresh_balance"
+LABEL_LOGIN_GOOGLE = "Login with Google"
+LABEL_BUY_CREDITS = "Buy Credits"
 from bpy.types import PropertyGroup, Panel
 from bpy.props import StringProperty, BoolProperty, EnumProperty, FloatProperty, IntProperty, CollectionProperty, PointerProperty
 from .model_config import (
@@ -514,7 +518,7 @@ class BananaPTRenderPanel(Panel):
         if not has_token:
             row = layout.row()
             row.alert = True
-            row.operator("banana.google_login", text="Login with Google", icon='URL')
+            row.operator(OP_GOOGLE_LOGIN, text=LABEL_LOGIN_GOOGLE, icon='URL')
         else:
             if not is_api_user:
                 # Balance display
@@ -529,15 +533,15 @@ class BananaPTRenderPanel(Panel):
                         row.label(text="Account Active", icon='LINKED')
                     else:
                         row.label(text="Beta Active", icon='LINKED')
-                row.operator("banana.refresh_balance", text="", icon='FILE_REFRESH')
+                row.operator(OP_REFRESH_BALANCE, text="", icon='FILE_REFRESH')
                 if is_credit_user:
-                    row.operator("banana.google_login", text="", icon='URL')
+                    row.operator(OP_GOOGLE_LOGIN, text="", icon='URL')
                 
                 # Buy Credits button for credit users (on the same row)
                 if is_credit_user:
                     if props.beta_balance >= 0 and props.beta_balance < 30:
                         row.alert = True
-                    row.operator("banana.open_store", text="Buy Credits", icon='PLUS')
+                    row.operator("banana.open_store", text=LABEL_BUY_CREDITS, icon='PLUS')
                 
                 # ─── Rating buttons (after render) ────────────────
                 if props.last_generation_id > 0 and not props.last_generation_rated:
@@ -709,16 +713,16 @@ class BananaPTOmniEngine(Panel):
         if not is_nanode and not is_personal:
             row = layout.row()
             row.alert = True
-            row.operator("banana.google_login", text="Login with Google", icon='URL')
+            row.operator(OP_GOOGLE_LOGIN, text=LABEL_LOGIN_GOOGLE, icon='URL')
         elif is_nanode:
             row = layout.row(align=True)
             if props.beta_balance >= 0:
                 row.label(text=f"Credits: {props.beta_balance}")
             else:
                 row.label(text="Nanode Account", icon='LINKED')
-            row.operator("banana.refresh_balance", text="", icon='FILE_REFRESH')
-            row.operator("banana.google_login", text="", icon='URL')
-            row.operator("banana.open_store", text="Buy Credits", icon='PLUS')
+            row.operator(OP_REFRESH_BALANCE, text="", icon='FILE_REFRESH')
+            row.operator(OP_GOOGLE_LOGIN, text="", icon='URL')
+            row.operator("banana.open_store", text=LABEL_BUY_CREDITS, icon='PLUS')
         else:
             layout.label(text="Advanced local mode", icon='LINKED')
 
@@ -735,7 +739,12 @@ class BananaPTOmniEngine(Panel):
             layout.separator()
             status = layout.box()
             status_value = props.omni_status.lower()
-            status_icon = 'ERROR' if "failed" in status_value else 'CHECKMARK' if "ready" in status_value else 'TIME'
+            if "failed" in status_value:
+                status_icon = 'ERROR'
+            elif "ready" in status_value:
+                status_icon = 'CHECKMARK'
+            else:
+                status_icon = 'TIME'
             status.label(text=props.omni_status, icon=status_icon)
 
 
@@ -1213,7 +1222,7 @@ class BananaPTTexturingNpanel(Panel):
             box = layout.box()
             box.alert = True
             box.label(text="No API key!", icon='ERROR')
-            box.operator("banana.google_login", text="Login with Google", icon='URL')
+            box.operator(OP_GOOGLE_LOGIN, text=LABEL_LOGIN_GOOGLE, icon='URL')
             return
 
         # ── Object info ──
@@ -1255,8 +1264,8 @@ class BananaPTTexturingNpanel(Panel):
                 row.label(text=f"Credits: {props.beta_balance}")
             else:
                 row.label(text="Credits: ...")
-            row.operator("banana.refresh_balance", text="", icon='FILE_REFRESH')
-            op = row.operator("wm.url_open", text="Buy Credits", icon='PLUS')
+            row.operator(OP_REFRESH_BALANCE, text="", icon='FILE_REFRESH')
+            op = row.operator("wm.url_open", text=LABEL_BUY_CREDITS, icon='PLUS')
             op.url = "https://nanode.tech/pricing/"
 
         # ── Rating ──

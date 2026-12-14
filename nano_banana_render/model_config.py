@@ -1,6 +1,9 @@
+MODEL_NB21 = "gemini-nano-banana-2.1"
+MODEL_OMNI = "gemini-omni-1.2-flash"
+
 IMAGE_MODEL_ITEMS = [
     ("NANO_BANANA_3", "Nano Banana 3", "gemini-nano-banana-3 - latest flagship, up to 8K, native RGBA alpha & direct upscale"),
-    ("NANO_BANANA_2_1", "Nano Banana 2.1", "gemini-nano-banana-2.1 - fast, balanced quality (up to 4K)"),
+    ("NANO_BANANA_2_1", "Nano Banana 2.1", f"{MODEL_NB21} - fast, balanced quality (up to 4K)"),
     ("NANO_BANANA_2_LITE", "Nano Banana 2 Lite", "gemini-3.1-flash-lite-image - fastest, 1K only"),
     ("NANO_BANANA_2", "Nano Banana 2", "gemini-3.1-flash-image - fast, balanced quality (up to 4K)"),
     ("NANO_BANANA_PRO", "Nano Banana Pro", "gemini-3-pro-image - high quality (up to 4K)"),
@@ -9,20 +12,20 @@ IMAGE_MODEL_ITEMS = [
 
 MODEL_MAP = {
     "NANO_BANANA_3": "gemini-nano-banana-3",
-    "NANO_BANANA_2_1": "gemini-nano-banana-2.1",
+    "NANO_BANANA_2_1": MODEL_NB21,
     "NANO_BANANA_2_LITE": "gemini-3.1-flash-lite-image",
     "NANO_BANANA_2": "gemini-3.1-flash-image",
     "NANO_BANANA_PRO": "gemini-3-pro-image",
     "NANO_BANANA": "gemini-2.5-flash-image",
     "gemini-nano-banana-3": "gemini-nano-banana-3",
-    "gemini-nano-banana-2.1": "gemini-nano-banana-2.1",
+    MODEL_NB21: MODEL_NB21,
 }
 
 IMAGE_COSTS = {
     "NANO_BANANA_3": {"1024": 10, "2048": 15, "4096": 60, "8192": 120, "AUTO": 10},
     "gemini-nano-banana-3": {"1024": 10, "2048": 15, "4096": 60, "8192": 120, "AUTO": 10},
     "NANO_BANANA_2_1": {"1024": 10, "2048": 15, "4096": 60, "8192": None, "AUTO": 10},
-    "gemini-nano-banana-2.1": {"1024": 10, "2048": 15, "4096": 60, "8192": None, "AUTO": 10},
+    MODEL_NB21: {"1024": 10, "2048": 15, "4096": 60, "8192": None, "AUTO": 10},
     "NANO_BANANA_2_LITE": {"1024": 5, "2048": None, "4096": None, "8192": None, "AUTO": 5},
     "NANO_BANANA_2": {"1024": 10, "2048": 15, "4096": 60, "8192": None, "AUTO": 10},
     "NANO_BANANA_PRO": {"1024": 30, "2048": 45, "4096": 60, "8192": None, "AUTO": 30},
@@ -70,10 +73,10 @@ VIDEO_EDIT_DURATION_ITEMS = [
     *OMNI_DURATION_ITEMS,
 ]
 
-DEFAULT_VIDEO_MODEL = "gemini-omni-1.2-flash"
+DEFAULT_VIDEO_MODEL = MODEL_OMNI
 
 OMNI_MODELS = {
-    "gemini-omni-1.2-flash",
+    MODEL_OMNI,
 }
 
 LEGACY_OMNI_MODELS = {
@@ -82,7 +85,7 @@ LEGACY_OMNI_MODELS = {
 }
 
 VIDEO_MODEL_ITEMS = [
-    ("gemini-omni-1.2-flash", "Gemini Omni 1.2 Flash", "Latest Gemini Omni 720p video generation and editing"),
+    (MODEL_OMNI, "Gemini Omni 1.2 Flash", "Latest Gemini Omni 720p video generation and editing"),
 ]
 
 VIDEO_DIRECTOR_TASK_ITEMS = [

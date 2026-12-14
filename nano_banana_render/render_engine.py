@@ -21,6 +21,8 @@ import uuid
 from datetime import datetime
 
 from . import auth_utils
+
+LOGIN_EXPIRED_MSG = "Nanode login expired. Log in with Google again."
 from .model_config import (
     DEFAULT_VIDEO_MODEL,
     MODEL_MAP,
@@ -134,7 +136,7 @@ class BananaOTRender(bpy.types.Operator):
                     props.beta_balance = int(account.get("balance") or 0)
             except beta_api.BetaAPIError as exc:
                 if beta_api.is_invalid_token_error(exc):
-                    message = "Nanode login expired. Log in with Google again."
+                    message = LOGIN_EXPIRED_MSG
                 else:
                     message = f"Nanode server check failed: {exc.message}"
                 print(f"[NANO BANANA] Auth check failed ({exc.status_code}): {message}")
@@ -157,7 +159,7 @@ class BananaOTRender(bpy.types.Operator):
                         props.beta_balance = int(account.get("balance") or 0)
                 except beta_api.BetaAPIError as exc:
                     if beta_api.is_invalid_token_error(exc):
-                        message = "Nanode login expired. Log in with Google again."
+                        message = LOGIN_EXPIRED_MSG
                     else:
                         message = f"Nanode server check failed: {exc.message}"
                     _set_omni_status(scene, message)
@@ -615,8 +617,8 @@ def _format_video_job_status(job: dict) -> str:
         return "Omni video ready"
     if status == "failed":
         return f"Omni failed: {job.get('error') or 'unknown error'}"
-    credits = job.get("reserved_credits") or job.get("credit_cost") or 0
-    return f"Omni {status} ({credits} credits)"
+    credit_count = job.get("reserved_credits") or job.get("credit_cost") or 0
+    return f"Omni {status} ({credit_count} credits)"
 
 
 def _schedule_omni_job_poll(scene_name: str, job_id: int):
@@ -688,11 +690,12 @@ def _schedule_omni_job_poll(scene_name: str, job_id: int):
 
 def _capture_dimensions(scene, base_res: int = 1024, aspect_ratio: str = "") -> tuple[int, int]:
     render = scene.render
-    aspect = (
-        _aspect_ratio_value(aspect_ratio)
-        if aspect_ratio
-        else render.resolution_x / render.resolution_y if render.resolution_y > 0 else 1.0
-    )
+    if aspect_ratio:
+        aspect = _aspect_ratio_value(aspect_ratio)
+    elif render.resolution_y > 0:
+        aspect = render.resolution_x / render.resolution_y
+    else:
+        aspect = 1.0
     if aspect >= 1.0:
         return base_res, max(1, int(base_res / aspect))
     return max(1, int(base_res * aspect)), base_res
@@ -705,11 +708,12 @@ def _even_dimension(value: int) -> int:
 
 def _capture_video_dimensions(scene, base_height: int = 720, aspect_ratio: str = "") -> tuple[int, int]:
     render = scene.render
-    aspect = (
-        _aspect_ratio_value(aspect_ratio)
-        if aspect_ratio
-        else render.resolution_x / render.resolution_y if render.resolution_y > 0 else 16 / 9
-    )
+    if aspect_ratio:
+        aspect = _aspect_ratio_value(aspect_ratio)
+    elif render.resolution_y > 0:
+        aspect = render.resolution_x / render.resolution_y
+    else:
+        aspect = 16 / 9
     if aspect >= 1.0:
         return _even_dimension(round(base_height * aspect)), _even_dimension(base_height)
     return _even_dimension(base_height), _even_dimension(round(base_height / aspect))
@@ -1159,7 +1163,6 @@ def _prepare_omni_capture(scene, props) -> dict:
 
 def _build_omni_prompt(
     user_prompt: str,
-    source_mode: str,
     media_type: str,
     style_reference_index: int | None = None,
 ) -> str:
@@ -1365,10 +1368,14 @@ class NanodeOmniRenderEngine(bpy.types.RenderEngine):
         reference_paths = list(_pre_capture.get('reference_paths') or [])
         style_reference_index = _pre_capture.get('style_reference_index')
         media_type = _pre_capture.get('media_type', 'image')
-        source_mode = _pre_capture.get('source_mode', 'WORKBENCH')
         request_id = _pre_capture.get('request_id') or uuid.uuid4().hex
         duration = int(getattr(props, "omni_duration", "") or "10")
-        task = 'edit' if media_type == 'video' else ('auto' if media_type == 'image_sequence' else 'image_to_video')
+        if media_type == 'video':
+            task = 'edit'
+        elif media_type == 'image_sequence':
+            task = 'auto'
+        else:
+            task = 'image_to_video'
         match_source_duration = media_type == 'video'
         if match_source_duration:
             try:
@@ -1387,7 +1394,6 @@ class NanodeOmniRenderEngine(bpy.types.RenderEngine):
             token = prefs.preferences.beta_token.strip() if prefs else ""
             omni_prompt = _build_omni_prompt(
                 props.prompt,
-                source_mode,
                 media_type,
                 style_reference_index,
             )
@@ -1482,7 +1488,7 @@ class NanodeOmniRenderEngine(bpy.types.RenderEngine):
 
         except beta_api.BetaAPIError as exc:
             if beta_api.is_invalid_token_error(exc):
-                message = "Nanode login expired. Log in with Google again."
+                message = LOGIN_EXPIRED_MSG
             else:
                 message = f"Omni server error: {exc.message}"
             _set_omni_status(scene, message)

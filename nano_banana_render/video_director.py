@@ -20,6 +20,17 @@ from bpy.types import Operator, Panel, PropertyGroup
 from bpy_extras.io_utils import ImportHelper
 
 from . import auth_utils, beta_api, gemini_api
+
+OP_VIDEO_USE_IMAGE = "nanode.video_use_image"
+OP_VIDEO_PICK_HISTORY = "nanode.video_pick_history_image"
+OP_VIDEO_LOAD_IMAGE = "nanode.video_load_image"
+OP_VIDEO_LOAD_SOURCE = "nanode.video_load_source"
+OP_VIDEO_USE_LAST_RESULT = "nanode.video_use_last_result"
+OP_VIDEO_CLEAR_IMAGE = "nanode.video_clear_image"
+OP_VIDEO_DIRECTOR_REFRESH = "nanode.video_director_refresh"
+OP_VIDEO_HISTORY_REFRESH = "nanode.video_history_refresh"
+LOGIN_EXPIRED_MSG = "Nanode login expired. Log in with Google again."
+CATEGORY_NANODE_VIDEO = "Nanode Video"
 from .model_config import (
     DEFAULT_VIDEO_MODEL,
     OMNI_DURATION_ITEMS,
@@ -443,7 +454,7 @@ def _history_items(_operator, context):
 
 
 class NanodeOTUseVideoImage(Operator):
-    bl_idname = "nanode.video_use_image"
+    bl_idname = OP_VIDEO_USE_IMAGE
     bl_label = "Use Image"
     bl_description = "Use the image currently shown in an Image Editor"
 
@@ -465,7 +476,7 @@ class NanodeOTUseVideoImage(Operator):
 
 
 class NanodeOTPickHistoryImage(Operator):
-    bl_idname = "nanode.video_pick_history_image"
+    bl_idname = OP_VIDEO_PICK_HISTORY
     bl_label = "Choose History Image"
     bl_description = "Choose a Nano Banana render or Image Editor result"
 
@@ -536,7 +547,7 @@ class NanodeOTUseRenderHistoryImage(Operator):
 
 
 class NanodeOTLoadVideoImage(Operator, ImportHelper):
-    bl_idname = "nanode.video_load_image"
+    bl_idname = OP_VIDEO_LOAD_IMAGE
     bl_label = "Load Video Reference"
     bl_description = "Load an image from disk"
 
@@ -558,7 +569,7 @@ class NanodeOTLoadVideoImage(Operator, ImportHelper):
 
 
 class NanodeOTLoadSourceVideo(Operator, ImportHelper):
-    bl_idname = "nanode.video_load_source"
+    bl_idname = OP_VIDEO_LOAD_SOURCE
     bl_label = "Load Source Video"
     bl_description = "Choose a video for Omni Edit Video"
 
@@ -578,7 +589,7 @@ class NanodeOTLoadSourceVideo(Operator, ImportHelper):
 
 
 class NanodeOTUseLastVideo(Operator):
-    bl_idname = "nanode.video_use_last_result"
+    bl_idname = OP_VIDEO_USE_LAST_RESULT
     bl_label = "Use Last Generated"
     bl_description = "Use the latest generated Nanode video as the Omni edit source"
 
@@ -739,7 +750,7 @@ class NanodeOTContinueFromPlayhead(Operator):
 
 
 class NanodeOTClearVideoImage(Operator):
-    bl_idname = "nanode.video_clear_image"
+    bl_idname = OP_VIDEO_CLEAR_IMAGE
     bl_label = "Clear Image"
     bl_description = "Remove the selected video input image"
 
@@ -951,7 +962,7 @@ class NanodeOTSubmitDirectorJob(Operator):
                     context.scene.gemini_render.beta_balance = int(account.get("balance") or 0)
             except beta_api.BetaAPIError as exc:
                 props.status = (
-                    "Nanode login expired. Log in with Google again."
+                    LOGIN_EXPIRED_MSG
                     if beta_api.is_invalid_token_error(exc)
                     else f"Nanode server check failed: {exc.message}"
                 )
@@ -1061,7 +1072,7 @@ class NanodeOTSubmitDirectorJob(Operator):
             return {'FINISHED'}
         except beta_api.BetaAPIError as exc:
             props.status = (
-                "Nanode login expired. Log in with Google again."
+                LOGIN_EXPIRED_MSG
                 if beta_api.is_invalid_token_error(exc)
                 else f"Video job failed: {exc.message}"
             )
@@ -1108,7 +1119,7 @@ class NanodeOTSubmitVideoEdit(Operator):
 
 
 class NanodeOTRefreshDirectorJob(Operator):
-    bl_idname = "nanode.video_director_refresh"
+    bl_idname = OP_VIDEO_DIRECTOR_REFRESH
     bl_label = "Refresh Job"
     bl_description = "Refresh the latest video job"
 
@@ -1124,7 +1135,7 @@ class NanodeOTRefreshDirectorJob(Operator):
             return {'FINISHED'}
         except beta_api.BetaAPIError as exc:
             props.status = (
-                "Nanode login expired. Log in with Google again."
+                LOGIN_EXPIRED_MSG
                 if beta_api.is_invalid_token_error(exc)
                 else f"Refresh failed: {exc.message}"
             )
@@ -1133,7 +1144,7 @@ class NanodeOTRefreshDirectorJob(Operator):
 
 
 class NanodeOTRefreshVideoHistory(Operator):
-    bl_idname = "nanode.video_history_refresh"
+    bl_idname = OP_VIDEO_HISTORY_REFRESH
     bl_label = "Refresh Video History"
     bl_description = "Sync video jobs from the Nanode account"
 
@@ -1298,7 +1309,7 @@ def _next_sequence_channel(scene, frame_start: int, frame_end: int, required_cha
 def load_video_result_to_sequencer(
     output_url: str,
     job_id: int,
-    label: str = "Nanode Video",
+    label: str = CATEGORY_NANODE_VIDEO,
     scene_name: str = "",
 ) -> str:
     video_path = beta_api.download_video_result(output_url, job_id)
@@ -1621,7 +1632,7 @@ def _schedule_video_editor(scene_name: str, strip_name: str = "") -> None:
 def load_video_path_to_sequencer(
     video_path: str,
     job_id: int = 0,
-    label: str = "Nanode Video",
+    label: str = CATEGORY_NANODE_VIDEO,
     scene_name: str = "",
     open_editor: bool = False,
 ) -> str:
@@ -1700,8 +1711,8 @@ def _format_video_job_status(job: dict) -> str:
         return "Video ready"
     if status == "failed":
         return f"Video failed: {job.get('error') or 'unknown error'}"
-    credits = job.get("reserved_credits") or job.get("credit_cost") or 0
-    return f"{status} ({credits} credits)"
+    credit_count = job.get("reserved_credits") or job.get("credit_cost") or 0
+    return f"{status} ({credit_count} credits)"
 
 
 def _apply_job_response(scene_name: str, job_id: int, response: dict) -> str:
@@ -1720,7 +1731,7 @@ def _apply_job_response(scene_name: str, job_id: int, response: dict) -> str:
             path = load_video_result_to_sequencer(
                 props.output_url,
                 job_id,
-                "Nanode Video",
+                CATEGORY_NANODE_VIDEO,
                 scene_name=scene_name,
             )
             props.loaded_job_id = job_id
@@ -1795,14 +1806,14 @@ def _draw_image_slot(layout, props, attr: str, label: str, target: str) -> None:
     box = layout.box()
     box.prop(props, attr, text=label)
     row = box.row(align=True)
-    op = row.operator("nanode.video_use_image", text="Editor", icon='IMAGE_DATA')
+    op = row.operator(OP_VIDEO_USE_IMAGE, text="Editor", icon='IMAGE_DATA')
     op.target = target
-    op = row.operator("nanode.video_pick_history_image", text="History", icon='TIME')
+    op = row.operator(OP_VIDEO_PICK_HISTORY, text="History", icon='TIME')
     op.target = target
-    op = row.operator("nanode.video_load_image", text="", icon='FILE_FOLDER')
+    op = row.operator(OP_VIDEO_LOAD_IMAGE, text="", icon='FILE_FOLDER')
     op.target = target
     if getattr(props, attr):
-        op = row.operator("nanode.video_clear_image", text="", icon='X')
+        op = row.operator(OP_VIDEO_CLEAR_IMAGE, text="", icon='X')
         op.target = target
 
 
@@ -1832,13 +1843,13 @@ def draw_video_history(
         header.prop(props, "show_video_history", text="Video History", icon=icon, emboss=False)
         refresh = header.row(align=True)
         refresh.enabled = bool(_get_nanode_token(context))
-        refresh.operator("nanode.video_history_refresh", text="", icon='FILE_REFRESH')
+        refresh.operator(OP_VIDEO_HISTORY_REFRESH, text="", icon='FILE_REFRESH')
         if not props.show_video_history:
             return
     elif _get_nanode_token(context):
         refresh = layout.row(align=True)
         refresh.alignment = 'RIGHT'
-        refresh.operator("nanode.video_history_refresh", text="Refresh", icon='FILE_REFRESH')
+        refresh.operator(OP_VIDEO_HISTORY_REFRESH, text="Refresh", icon='FILE_REFRESH')
 
     visible = [
         index
@@ -1852,7 +1863,12 @@ def draw_video_history(
     for index in reversed(visible):
         item = props.video_history[index]
         box = layout.box()
-        status_icon = 'CHECKMARK' if item.status == 'succeeded' else 'ERROR' if item.status == 'failed' else 'TIME'
+        if item.status == 'succeeded':
+            status_icon = 'CHECKMARK'
+        elif item.status == 'failed':
+            status_icon = 'ERROR'
+        else:
+            status_icon = 'TIME'
         row = box.row(align=True)
         row.label(text=_video_model_label(item.model), icon=status_icon)
         if item.job_id:
@@ -1949,10 +1965,10 @@ def _draw_video_director(layout, context) -> None:
         box = layout.box()
         box.prop(props, "source_video_path", text="Source Video")
         row = box.row(align=True)
-        row.operator("nanode.video_load_source", text="Choose Video", icon='FILE_MOVIE')
+        row.operator(OP_VIDEO_LOAD_SOURCE, text="Choose Video", icon='FILE_MOVIE')
         use_last = row.row(align=True)
         use_last.enabled = bool(props.last_video_path and os.path.isfile(bpy.path.abspath(props.last_video_path)))
-        use_last.operator("nanode.video_use_last_result", text="Use Last", icon='RECOVER_LAST')
+        use_last.operator(OP_VIDEO_USE_LAST_RESULT, text="Use Last", icon='RECOVER_LAST')
 
     validation_error = _model_validation_error(props)
     if validation_error:
@@ -2002,7 +2018,7 @@ def _draw_video_director(layout, context) -> None:
     if props.last_job_id:
         row = layout.row(align=True)
         row.label(text=f"Job #{props.last_job_id}", icon='TIME')
-        row.operator("nanode.video_director_refresh", text="", icon='FILE_REFRESH')
+        row.operator(OP_VIDEO_DIRECTOR_REFRESH, text="", icon='FILE_REFRESH')
     if props.status:
         layout.label(text=props.status, icon='INFO')
     layout.separator()
@@ -2079,12 +2095,17 @@ def _draw_video_editor(layout, context) -> None:
         layout.separator()
         status_box = layout.box()
         status_value = props.status.lower()
-        status_icon = 'ERROR' if "failed" in status_value else 'CHECKMARK' if "ready" in status_value else 'TIME'
+        if "failed" in status_value:
+            status_icon = 'ERROR'
+        elif "ready" in status_value:
+            status_icon = 'CHECKMARK'
+        else:
+            status_icon = 'TIME'
         status = status_box.row(align=True)
         label = f"Job #{props.last_job_id}: {props.status}" if props.last_job_id else props.status
         status.label(text=label, icon=status_icon)
         if props.last_job_id:
-            status.operator("nanode.video_director_refresh", text="", icon='FILE_REFRESH')
+            status.operator(OP_VIDEO_DIRECTOR_REFRESH, text="", icon='FILE_REFRESH')
 
 
 class NANODE_PT_VideoDirector3D(Panel):
@@ -2092,7 +2113,7 @@ class NANODE_PT_VideoDirector3D(Panel):
     bl_idname = "NANODE_PT_video_director_3d"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "Nanode Video"
+    bl_category = CATEGORY_NANODE_VIDEO
 
     def draw(self, context):
         _draw_video_director(self.layout, context)
@@ -2103,7 +2124,7 @@ class NANODE_PT_VideoDirectorSequencer(Panel):
     bl_idname = "NANODE_PT_video_director_sequencer"
     bl_space_type = 'SEQUENCE_EDITOR'
     bl_region_type = 'UI'
-    bl_category = "Nanode Video"
+    bl_category = CATEGORY_NANODE_VIDEO
     bl_order = 10
     bl_options = {'DEFAULT_CLOSED'}
 
@@ -2116,7 +2137,7 @@ class NANODE_PT_VideoEditorSequencer(Panel):
     bl_idname = "NANODE_PT_video_editor_sequencer"
     bl_space_type = 'SEQUENCE_EDITOR'
     bl_region_type = 'UI'
-    bl_category = "Nanode Video"
+    bl_category = CATEGORY_NANODE_VIDEO
     bl_order = 0
 
     def draw(self, context):
@@ -2128,7 +2149,7 @@ class NANODE_PT_VideoEditorPrompt(Panel):
     bl_idname = "NANODE_PT_video_editor_prompt"
     bl_space_type = 'SEQUENCE_EDITOR'
     bl_region_type = 'UI'
-    bl_category = "Nanode Video"
+    bl_category = CATEGORY_NANODE_VIDEO
     bl_parent_id = "NANODE_PT_video_editor_sequencer"
     bl_order = 0
 
@@ -2143,7 +2164,7 @@ class NANODE_PT_VideoEditorInput(Panel):
     bl_idname = "NANODE_PT_video_editor_input"
     bl_space_type = 'SEQUENCE_EDITOR'
     bl_region_type = 'UI'
-    bl_category = "Nanode Video"
+    bl_category = CATEGORY_NANODE_VIDEO
     bl_parent_id = "NANODE_PT_video_editor_sequencer"
     bl_order = 1
 
@@ -2160,12 +2181,12 @@ class NANODE_PT_VideoEditorInput(Panel):
         selected.enabled = _selected_movie_strip(context) is not None
         selected.operator("nanode.video_use_selected_strip", text="Use Selected Clip", icon='FILE_MOVIE')
         sources = layout.row(align=True)
-        sources.operator("nanode.video_load_source", text="Choose File", icon='FILE_FOLDER')
+        sources.operator(OP_VIDEO_LOAD_SOURCE, text="Choose File", icon='FILE_FOLDER')
         use_last = sources.row(align=True)
         use_last.enabled = bool(
             props.last_video_path and os.path.isfile(bpy.path.abspath(props.last_video_path))
         )
-        use_last.operator("nanode.video_use_last_result", text="Last Result", icon='RECOVER_LAST')
+        use_last.operator(OP_VIDEO_USE_LAST_RESULT, text="Last Result", icon='RECOVER_LAST')
 
         layout.separator()
         layout.prop(props, "edit_duration")
@@ -2180,7 +2201,7 @@ class NANODE_PT_VideoEditorStyle(Panel):
     bl_idname = "NANODE_PT_video_editor_style"
     bl_space_type = 'SEQUENCE_EDITOR'
     bl_region_type = 'UI'
-    bl_category = "Nanode Video"
+    bl_category = CATEGORY_NANODE_VIDEO
     bl_parent_id = "NANODE_PT_video_editor_sequencer"
     bl_options = {'DEFAULT_CLOSED'}
     bl_order = 2
@@ -2198,14 +2219,14 @@ class NANODE_PT_VideoEditorStyle(Panel):
         layout.active = props.use_style_reference
         layout.prop(props, "style_reference_image", text="Image")
         row = layout.row(align=True)
-        operator = row.operator("nanode.video_use_image", text="Editor", icon='IMAGE_DATA')
+        operator = row.operator(OP_VIDEO_USE_IMAGE, text="Editor", icon='IMAGE_DATA')
         operator.target = 'STYLE'
-        operator = row.operator("nanode.video_pick_history_image", text="History", icon='TIME')
+        operator = row.operator(OP_VIDEO_PICK_HISTORY, text="History", icon='TIME')
         operator.target = 'STYLE'
-        operator = row.operator("nanode.video_load_image", text="", icon='FILE_FOLDER')
+        operator = row.operator(OP_VIDEO_LOAD_IMAGE, text="", icon='FILE_FOLDER')
         operator.target = 'STYLE'
         if props.style_reference_image:
-            operator = row.operator("nanode.video_clear_image", text="", icon='X')
+            operator = row.operator(OP_VIDEO_CLEAR_IMAGE, text="", icon='X')
             operator.target = 'STYLE'
 
 
@@ -2214,7 +2235,7 @@ class NANODE_PT_VideoEditorHistory(Panel):
     bl_idname = "NANODE_PT_video_editor_history"
     bl_space_type = 'SEQUENCE_EDITOR'
     bl_region_type = 'UI'
-    bl_category = "Nanode Video"
+    bl_category = CATEGORY_NANODE_VIDEO
     bl_parent_id = "NANODE_PT_video_editor_sequencer"
     bl_options = {'DEFAULT_CLOSED'}
     bl_order = 3
@@ -2233,7 +2254,7 @@ class NANODE_PT_VideoFramesImageEditor(Panel):
     bl_idname = "NANODE_PT_video_frames_image_editor"
     bl_space_type = 'IMAGE_EDITOR'
     bl_region_type = 'UI'
-    bl_category = "Nanode Video"
+    bl_category = CATEGORY_NANODE_VIDEO
 
     def draw(self, context):
         layout = self.layout
@@ -2253,7 +2274,7 @@ class NANODE_PT_VideoFramesImageEditor(Panel):
             ('REFERENCE_3', "Use as Reference 3"),
             ('STYLE', "Use as Video Style"),
         ):
-            operator = column.operator("nanode.video_use_image", text=label, icon='ADD')
+            operator = column.operator(OP_VIDEO_USE_IMAGE, text=label, icon='ADD')
             operator.target = target
 
 
