@@ -60,6 +60,12 @@ if "bpy" in locals():
         importlib.reload(smart_points)
     if "image_edit_thread" in locals():
         importlib.reload(image_edit_thread)
+    if "render_overlay" in locals():
+        try:
+            render_overlay.cleanup()
+        except Exception:
+            pass
+        importlib.reload(render_overlay)
     if "render_engine" in locals():
         importlib.reload(render_engine)
     if "beta_api" in locals():
@@ -91,6 +97,7 @@ from . import image_editor
 from . import video_director
 from . import smart_points
 from . import image_edit_thread
+from . import render_overlay
 from . import render_engine
 from . import beta_api
 from . import texture_pipeline
@@ -351,7 +358,11 @@ def unregister():
     # Clear history previews gallery
     history_previews.clear_previews()
 
-    # Unregister render engine
+    # Unregister render engine & GPU overlay
+    try:
+        render_overlay.cleanup()
+    except Exception:
+        pass
     try:
         render_engine.unregister()
     except Exception:

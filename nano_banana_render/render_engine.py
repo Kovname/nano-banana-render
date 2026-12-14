@@ -23,6 +23,7 @@ import uuid
 from datetime import datetime
 
 from . import auth_utils
+from . import render_overlay
 
 LOGIN_EXPIRED_MSG = "Nanode login expired. Log in with Google again."
 from .model_config import (
@@ -259,8 +260,15 @@ class BananaOTRender(bpy.types.Operator):
                 pass
             return {'CANCELLED'}
 
-        # --- Step 2: Trigger F12 render (engine picks up stored capture) ---
-        bpy.ops.render.render('INVOKE_DEFAULT')
+        # --- Step 2: Activate 60 FPS GPU shader overlay & trigger F12 render ---
+        render_overlay.start_overlay_main_thread(path)
+        try:
+            render_res = bpy.ops.render.render('INVOKE_DEFAULT')
+        except Exception:
+            render_overlay.stop_overlay()
+            raise
+        if 'CANCELLED' in render_res:
+            render_overlay.stop_overlay()
 
         return {'FINISHED'}
 
@@ -435,35 +443,42 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
             finally:
                 worker_state["done"] = True
 
-        # Open Render Result immediately so Blender ticks its native timer and displays live AI aura
+        # Open Render Result immediately so Blender ticks its native timer and displays crisp preview under GPU aura
         result = self.begin_result(0, 0, render_w, render_h)
-        aura_ctx = _create_ai_aura_context(depth_path, render_w, render_h)
+        result_closed = False
+        self.update_stats("", f"Nanode AI · {model_name}")
+
+        if depth_path and os.path.isfile(depth_path):
+            try:
+                with open(depth_path, "rb") as f:
+                    preview_bytes = f.read()
+                preview_linear = _decode_image_bytes_to_linear_rgba(preview_bytes, render_w, render_h)
+                result.layers[0].passes["Combined"].rect.foreach_set(preview_linear)
+                self.update_result(result)
+            except Exception as exc:
+                print(f"[NANO BANANA] Crisp preview upload skipped: {exc}")
 
         worker_thread = threading.Thread(target=_api_worker, daemon=True)
         worker_thread.start()
 
         try:
-            frame_idx = 0
             while not worker_state["done"]:
                 if self.test_break():
+                    render_overlay.stop_overlay()
                     self.end_result(result, cancel=True)
+                    result_closed = True
                     return
 
                 elapsed_now = time.time() - render_start
                 progress = min(0.95, 1.0 - math.exp(-elapsed_now / 12.0))
                 self.update_progress(progress)
-                self.update_stats("", f"Nanode AI ({model_name}) | {elapsed_now:05.1f}s")
-
-                if aura_ctx is not None and frame_idx % 2 == 0:
-                    frame_buf = _render_ai_aura_frame(aura_ctx, elapsed_now)
-                    result.layers[0].passes["Combined"].rect.foreach_set(frame_buf)
-                    self.update_result(result)
-
-                frame_idx += 1
-                time.sleep(0.12)
+                self.update_stats("", f"Nanode AI · {model_name}")
+                time.sleep(0.08)
 
             if worker_state["error"] is not None:
+                render_overlay.stop_overlay()
                 self.end_result(result, cancel=True)
+                result_closed = True
                 raise worker_state["error"]
 
             image_data = worker_state["image_data"]
@@ -479,6 +494,9 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 threading_utils.execute_in_main_thread(_update_beta_ui)
 
         except beta_api.BetaAPIError as e:
+            if not result_closed:
+                self.end_result(result, cancel=True)
+                result_closed = True
             if e.status_code == 402:
                 try:
                     import json
@@ -507,6 +525,9 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
             return
 
         except Exception as e:
+            if not result_closed:
+                self.end_result(result, cancel=True)
+                result_closed = True
             print(f"[NANO BANANA] ERROR: {type(e).__name__}: {e}")
             if type(e).__name__ == "GeminiAPIError":
                 self.report({'ERROR'}, f"Google API Error: {str(e)}")
@@ -514,6 +535,7 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 self.report({'ERROR'}, f"AI generation failed: {str(e)}")
             return
         finally:
+            render_overlay.stop_overlay()
             if reference_path:
                 try:
                     os.unlink(reference_path)
@@ -541,7 +563,7 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
 
         elapsed = time.time() - render_start
         self.update_progress(1.0)
-        self.update_stats("", f"Nanode AI done in {elapsed:.1f}s")
+        self.update_stats("", f"Nanode AI · {model_name}")
 
         def _process_result_main_thread():
             _finalize_render_in_main_thread(image_data, props.prompt, scene, elapsed)
@@ -634,85 +656,6 @@ def _decode_image_bytes_to_linear_rgba(image_data: bytes, render_w: int, render_
                 os.unlink(temp_path)
             except OSError:
                 pass
-
-
-def _create_ai_aura_context(image_path: str, render_w: int, render_h: int):
-    """Precompute ultra-lightweight ~220px base preview + phosphor-dot aura grid."""
-    try:
-        import numpy as np
-
-        scale = min(1.0, 220.0 / max(1, render_w, render_h))
-        sw = max(32, int(round(render_w * scale)))
-        sh = max(32, int(round(render_h * scale)))
-
-        if image_path and os.path.isfile(image_path):
-            with open(image_path, "rb") as f:
-                raw_bytes = f.read()
-            base_flat = _decode_image_bytes_to_linear_rgba(raw_bytes, sw, sh)
-            base_s = base_flat.reshape((sh, sw, 4)).copy()
-            base_s[:, :, :3] *= 0.48
-            base_s[:, :, 3] = 1.0
-        else:
-            base_s = np.zeros((sh, sw, 4), dtype=np.float32)
-            base_s[:, :, :3] = 0.015
-            base_s[:, :, 3] = 1.0
-
-        xs = np.linspace(0.0, 1.0, sw, dtype=np.float32)[None, :]
-        ys = np.linspace(0.0, 1.0, sh, dtype=np.float32)[:, None]
-
-        # Subtle glowing border aura (strongest near edges, soft in center)
-        edge_x = np.maximum(0.0, 1.0 - np.minimum(xs, 1.0 - xs) * 5.0)
-        edge_y = np.maximum(0.0, 1.0 - np.minimum(ys, 1.0 - ys) * 5.0)
-        edge_glow = np.clip(np.maximum(edge_x, edge_y) ** 1.8, 0.0, 1.0)
-
-        # RGB phosphor halftone dot-matrix pattern (chromatic dot aura)
-        gx = np.arange(sw, dtype=np.float32)[None, :] * 1.15
-        gy = np.arange(sh, dtype=np.float32)[:, None] * 1.15
-        dot_r = np.clip(0.5 + 0.5 * np.sin(gx) * np.sin(gy), 0.0, 1.0) ** 1.6
-        dot_g = np.clip(0.5 + 0.5 * np.sin(gx + 2.094) * np.sin(gy + 1.047), 0.0, 1.0) ** 1.6
-        dot_b = np.clip(0.5 + 0.5 * np.sin(gx + 4.188) * np.sin(gy + 2.094), 0.0, 1.0) ** 1.6
-
-        yi = np.linspace(0, sh - 1, render_h).astype(np.int32)
-        xi = np.linspace(0, sw - 1, render_w).astype(np.int32)
-
-        return {
-            "base_s": base_s,
-            "small_out": np.empty_like(base_s),
-            "xs": xs,
-            "ys": ys,
-            "edge_glow": edge_glow,
-            "dot_r": dot_r,
-            "dot_g": dot_g,
-            "dot_b": dot_b,
-            "yi": yi,
-            "xi": xi,
-        }
-    except Exception as exc:
-        print(f"[NANO BANANA] AI aura preview unavailable: {exc}")
-        return None
-
-
-def _render_ai_aura_frame(ctx: dict, t: float):
-    """Render one lightweight iridescent RGB phosphor-dot AI aura frame."""
-    import numpy as np
-
-    xs = ctx["xs"]
-    ys = ctx["ys"]
-
-    warp = 0.55 * np.sin(ys * 4.2 + t * 1.3) + 0.35 * np.cos(xs * 3.8 - t * 1.1)
-    band = 0.5 + 0.5 * np.sin((xs * 4.6 + ys * 3.2) - t * 2.3 + warp)
-    wave = (band ** 2.0) * 0.55 + ctx["edge_glow"] * (0.45 + 0.25 * math.sin(t * 2.6))
-    crest = (band ** 5.0) * 0.28
-
-    small_out = ctx["small_out"]
-    np.copyto(small_out, ctx["base_s"])
-    small_out[:, :, 0] += wave * (0.28 + 0.72 * ctx["dot_r"]) * (0.55 + 0.45 * np.sin(xs * 2.5 - t * 1.4)) * 0.48 + crest
-    small_out[:, :, 1] += wave * (0.24 + 0.76 * ctx["dot_g"]) * (0.50 + 0.45 * np.sin(ys * 2.8 + t * 1.6 + 1.2)) * 0.42 + crest * 0.62
-    small_out[:, :, 2] += wave * (0.28 + 0.72 * ctx["dot_b"]) * (0.55 + 0.45 * np.cos((xs - ys) * 2.4 + t * 1.5)) * 0.52 + crest * 0.08
-    np.clip(small_out[:, :, :3], 0.0, 1.0, out=small_out[:, :, :3])
-
-    full = np.take(np.take(small_out, ctx["yi"], axis=0), ctx["xi"], axis=1)
-    return full.ravel()
 
 
 def _normalize_video_aspect_ratio(value: str) -> str:
@@ -1451,6 +1394,7 @@ def reset_runtime_state():
     _omni_autotrigger_pending = False
     _finish_omni_submission(apply_cooldown=False)
     _cleanup_capture()
+    render_overlay.stop_overlay()
 
 
 class NanodeOmniRenderEngine(bpy.types.RenderEngine):
