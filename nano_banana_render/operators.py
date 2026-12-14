@@ -4,19 +4,14 @@ from bpy.types import Operator
 from bpy.props import IntProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 import os
-import tempfile
 import logging
 from . import gemini_api
 from . import auth_utils
-from . import depth_utils
-from . import threading_utils
 from .credentials import (
     save_credentials_file,
-    load_credentials_file,
     delete_credentials_file,
     get_user_email,
     get_user_name,
-    restore_credentials_on_startup,
 )
 
 logger = logging.getLogger("nano_banana")
@@ -978,8 +973,8 @@ class BananaOTGoogleLogin(Operator):
                                 for area in window.screen.areas:
                                     area.tag_redraw()
 
-                        except Exception as ex:
-                            logger.error("Error saving credentials: %s", ex)
+                        except Exception:
+                            logger.exception("Error saving credentials")
 
                     execute_in_main_thread(_save_credentials)
 

@@ -10,7 +10,7 @@ import numpy as np
 from bpy.types import Operator, PropertyGroup
 from bpy.props import (
     StringProperty, FloatProperty, FloatVectorProperty,
-    IntProperty, CollectionProperty, BoolProperty,
+    IntProperty,
 )
 from gpu_extras.batch import batch_for_shader
 
@@ -224,7 +224,6 @@ def build_composite(image, points):
         # 1D array for foolproof indexing
         pixels = np.array(image.pixels[:], dtype=np.float32)
 
-        import math
         marker_r = max(8, w // 80)  # slightly larger
         outline_w = max(2, marker_r // 4)
         r_out = marker_r + outline_w

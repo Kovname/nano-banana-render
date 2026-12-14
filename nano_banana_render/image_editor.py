@@ -931,9 +931,6 @@ class NanoBananaOTFinalizeComposite(Operator):
     bl_options = {'REGISTER'}
     
     def execute(self, context):
-        wm = context.window_manager
-        props = wm.nano_banana_editor
-        
         if not context.space_data or context.space_data.type != 'IMAGE_EDITOR':
             self.report({'ERROR'}, "Must be in Image Editor")
             return {'CANCELLED'}

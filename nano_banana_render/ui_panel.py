@@ -4,7 +4,6 @@ import bpy
 
 OP_RATE_GEN = "banana.rate_generation"
 OP_TOGGLE_FEEDBACK = "banana.toggle_feedback"
-from typing import Callable, Any, Optional
 from bpy.types import PropertyGroup, Panel
 from bpy.props import StringProperty, BoolProperty, EnumProperty, FloatProperty, IntProperty, CollectionProperty, PointerProperty
 from .model_config import (

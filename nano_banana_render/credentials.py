@@ -29,8 +29,8 @@ def save_credentials_file(api_key: str, email: str, name: str) -> None:
         with open(get_credentials_path(), "w", encoding="utf-8") as f:
             json.dump(data, f)
         logger.info("Credentials saved to %s", get_credentials_path())
-    except OSError as e:
-        logger.error("Failed to save credentials: %s", e)
+    except OSError:
+        logger.exception("Failed to save credentials")
 
 
 def load_credentials_file() -> dict:
@@ -40,8 +40,8 @@ def load_credentials_file() -> dict:
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        logger.error("Failed to load credentials: %s", e)
+    except (OSError, json.JSONDecodeError):
+        logger.exception("Failed to load credentials")
     return {}
 
 
@@ -52,8 +52,8 @@ def delete_credentials_file() -> None:
         if os.path.exists(path):
             os.remove(path)
             logger.info("Credentials file deleted")
-    except OSError as e:
-        logger.error("Failed to delete credentials: %s", e)
+    except OSError:
+        logger.exception("Failed to delete credentials")
 
 
 def get_user_email() -> str:

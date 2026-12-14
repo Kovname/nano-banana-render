@@ -15,7 +15,7 @@ import bpy
 import math
 import os
 import tempfile
-from mathutils import Vector, Euler
+from mathutils import Vector
 
 # ── Constants ────────────────────────────────────────────────────
 
@@ -1178,7 +1178,7 @@ def _build_projection_group(cameras: list, texture_paths: list):
 
     # Weighted sum: Σ (w_i / sum) * color_i
     prev_color = None
-    for i, cd in enumerate(cam_data):
+    for cd in cam_data:
         row_y = cd['row_y']
 
         # Normalize: w_i / sum

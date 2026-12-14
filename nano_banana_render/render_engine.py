@@ -16,7 +16,6 @@ import os
 import time
 import tempfile
 import shutil
-import json
 import re
 import uuid
 from datetime import datetime
@@ -377,7 +376,7 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
         try:
             if auth_utils.is_google_api_key(token):
                 # ─── Direct Google API Mode ───
-                from .gemini_api import GeminiAPI, GeminiAPIError
+                from .gemini_api import GeminiAPI
                 
                 # Turn off beta UI elements for API key users
                 def _update_direct_ui():
@@ -1558,7 +1557,6 @@ def _save_render_to_history(image_data: bytes, user_prompt: str, scene):
     """Save render result to history with packed image data."""
     import tempfile
     import datetime
-    import shutil
 
     if not user_prompt:
         return

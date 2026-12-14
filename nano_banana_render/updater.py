@@ -1,5 +1,4 @@
 import bpy
-import threading
 import urllib.request
 import json
 import os
@@ -49,7 +48,9 @@ class NanodeOTInstallUpdate(bpy.types.Operator):
                     if not rel_path or member_path.endswith('/'):
                         continue
                         
-                    target_path = os.path.join(addon_dir, rel_path)
+                    target_path = os.path.realpath(os.path.join(addon_dir, rel_path))
+                    if os.path.commonpath([addon_dir, target_path]) != addon_dir:
+                        raise ValueError(f"Unsafe path in update archive: {rel_path}")
                     os.makedirs(os.path.dirname(target_path), exist_ok=True)
                     
                     with zip_ref.open(member) as source, open(target_path, 'wb') as target:

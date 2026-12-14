@@ -1,8 +1,7 @@
 import bpy
 import threading
 from queue import Queue
-from typing import Callable, Any, Optional
-import time
+from typing import Callable, Optional
 
 class BlenderThreadManager:
     """Manager for thread-safe operations with Blender"""

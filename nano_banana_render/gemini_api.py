@@ -191,7 +191,6 @@ import base64
 
 class GeminiAPIError(Exception):
     """Custom exception for Gemini API errors"""
-    pass
 
 
 def validate_google_api_key(api_key: str, timeout: int = 20) -> tuple[bool, str]:
@@ -882,7 +881,6 @@ class GeminiAPI:
                     "blender_version": blender_version,
                 }
                 
-                import traceback
                 import json
                 from urllib import request as urllib_request
                 

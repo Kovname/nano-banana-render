@@ -1,12 +1,9 @@
 import bpy
-import numpy as np
 import os
 import tempfile
-from typing import Optional, Tuple
 
 class DepthRenderError(Exception):
     """Custom exception for depth rendering errors"""
-    pass
 
 class DepthRenderer:
     """Handles depth map rendering and normalization"""

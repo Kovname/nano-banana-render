@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from bpy.types import Operator
-from bpy.props import IntProperty, StringProperty
+from bpy.props import StringProperty
 
 from . import texture_pipeline as pipe
 from . import beta_api
