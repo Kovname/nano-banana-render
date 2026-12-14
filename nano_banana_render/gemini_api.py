@@ -1067,31 +1067,7 @@ class GeminiAPI:
             
             # Parse response
             result = json.loads(resp_text)
-            
-            if 'candidates' not in result or not result['candidates']:
-                raise GeminiAPIError("No image generated.")
-            
-            candidate = result['candidates'][0]
-            if 'content' not in candidate:
-                raise GeminiAPIError("Invalid response format.")
-            
-            parts = candidate['content']['parts']
-            
-            # Find and extract image data
-            for part in parts:
-                inline_data = part.get('inline_data') or part.get('inlineData')
-                if inline_data:
-                    data = inline_data.get('data') or inline_data.get('bytes')
-                    if data:
-                        mime_type = inline_data.get('mime_type', inline_data.get('mimeType', MIME_PNG))
-                        return base64.b64decode(data), mime_type
-            
-            # Fallback to placeholder
-            text_parts = [part.get('text', '') for part in parts if 'text' in part]
-            if text_parts:
-                return self._create_placeholder_image()
-            
-            raise GeminiAPIError("No image data found in API response")
+            return self._extract_rest_response_image(result)
             
         except json.JSONDecodeError:
             raise GeminiAPIError("Failed to parse API response")

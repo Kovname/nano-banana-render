@@ -76,6 +76,24 @@ def _get_addon_versions() -> tuple[str, str]:
     return blender_version, addon_version
 
 
+def _execute_json_request(req, timeout: int) -> dict:
+    """Execute a urllib Request and return parsed JSON or raise BetaAPIError."""
+    try:
+        with urllib_request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except HTTPError as e:
+        try:
+            body = json.loads(e.read().decode("utf-8"))
+            detail = body.get("detail", str(e))
+        except ValueError:
+            detail = str(e)
+        raise BetaAPIError(e.code, detail)
+    except URLError as e:
+        raise BetaAPIError(0, f"Cannot connect to server: {e.reason}")
+    except Exception as e:
+        raise BetaAPIError(0, f"Network error: {str(e)}")
+
+
 def _post(endpoint: str, data: dict, timeout: int = 120) -> dict:
     """POST JSON to server endpoint. Returns parsed response."""
     url = f"{_get_server_url()}{endpoint}"
@@ -87,43 +105,14 @@ def _post(endpoint: str, data: dict, timeout: int = 120) -> dict:
         headers={"Content-Type": "application/json"},
         method="POST"
     )
-
-    try:
-        with urllib_request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except HTTPError as e:
-        # Parse server error message
-        try:
-            body = json.loads(e.read().decode("utf-8"))
-            detail = body.get("detail", str(e))
-        except ValueError:
-            detail = str(e)
-        raise BetaAPIError(e.code, detail)
-    except URLError as e:
-        raise BetaAPIError(0, f"Cannot connect to server: {e.reason}")
-    except Exception as e:
-        raise BetaAPIError(0, f"Network error: {str(e)}")
+    return _execute_json_request(req, timeout)
 
 
 def _get(endpoint: str, timeout: int = 10) -> dict:
     """GET from server endpoint. Returns parsed response."""
     url = f"{_get_server_url()}{endpoint}"
     req = urllib_request.Request(url, method="GET")
-
-    try:
-        with urllib_request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except HTTPError as e:
-        try:
-            body = json.loads(e.read().decode("utf-8"))
-            detail = body.get("detail", str(e))
-        except ValueError:
-            detail = str(e)
-        raise BetaAPIError(e.code, detail)
-    except URLError as e:
-        raise BetaAPIError(0, f"Cannot connect to server: {e.reason}")
-    except Exception as e:
-        raise BetaAPIError(0, f"Network error: {str(e)}")
+    return _execute_json_request(req, timeout)
 
 
 class BetaAPIError(Exception):
