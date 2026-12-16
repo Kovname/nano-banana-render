@@ -902,142 +902,164 @@ class BananaOTGoogleLogin(Operator):
     bl_description = "Log in with your Google account. API key is saved automatically — no copy-paste needed!"
 
     _server = None
+    _poll_stop = None
     _thread = None
 
     def execute(self, context):
-        import webbrowser
+        import secrets
         import threading
-        import json
-        from http.server import HTTPServer, BaseHTTPRequestHandler
-        from urllib.parse import urlparse, parse_qs, urlencode
-        import socket
+        import time
+        import webbrowser
+        from urllib.parse import urlencode
         from . import beta_api
+        from .threading_utils import execute_in_main_thread
 
-        
-        # ─── Find a free port ─────────────────────────────────
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind(('localhost', 0))
-        port = sock.getsockname()[1]
-        sock.close()
+        # Cancel any previous polling thread
+        if BananaOTGoogleLogin._poll_stop is not None:
+            BananaOTGoogleLogin._poll_stop.set()
 
-        # ─── Callback handler ─────────────────────────────────
-        class CallbackHandler(BaseHTTPRequestHandler):
-            received_data = {}
+        stop_event = threading.Event()
+        BananaOTGoogleLogin._poll_stop = stop_event
+        session_id = secrets.token_urlsafe(24)
 
-            def do_GET(self_handler):
-                parsed = urlparse(self_handler.path)
-                if parsed.path == "/nanode_auth_callback":
-                    params = parse_qs(parsed.query)
-                    api_key = params.get("api_key", [""])[0]
-                    email = params.get("email", [""])[0]
-                    name = params.get("name", [""])[0]
-                    balance = params.get("balance", ["0"])[0]
-
-                    CallbackHandler.received_data = {
-                        "api_key": api_key,
-                        "email": email,
-                        "name": name,
-                        "balance": int(balance) if balance.isdigit() else 0,
-                    }
-
-                    # Show success page in browser
-                    html = _login_success_html(name, email, balance)
-                    self_handler.send_response(200)
-                    self_handler.send_header("Content-Type", "text/html; charset=utf-8")
-                    self_handler.end_headers()
-                    self_handler.wfile.write(html.encode("utf-8"))
-
-                    # Schedule saving to Blender prefs from main thread
-                    from .threading_utils import execute_in_main_thread
-
-                    def _save_credentials():
-                        try:
-                            prefs = bpy.context.preferences.addons.get(__package__)
-                            if prefs and hasattr(prefs.preferences, "beta_token"):
-                                prefs.preferences.beta_token = api_key
-                                logger.info("API key saved automatically for %s", email)
-
-                            # Save to persistent file
-                            save_credentials_file(api_key, email, name)
-
-                            # Update balance in scene props
-                            try:
-                                for scene in bpy.data.scenes:
-                                    if hasattr(scene, "gemini_render"):
-                                        scene.gemini_render.beta_balance = int(balance) if balance.isdigit() else 0
-                            except Exception:
-                                pass
-
-                            # Redraw all UI
-                            for window in bpy.context.window_manager.windows:
-                                for area in window.screen.areas:
-                                    area.tag_redraw()
-
-                        except Exception:
-                            logger.exception("Error saving credentials")
-
-                    execute_in_main_thread(_save_credentials)
-
-                    # Shut down server after a short delay
-                    import threading as _th
-                    _th.Timer(1.0, self_handler.server.shutdown).start()
-
-                else:
-                    self_handler.send_response(404)
-                    self_handler.end_headers()
-
-            def do_POST(self_handler):
-                parsed = urlparse(self_handler.path)
-                if parsed.path != "/nanode_auth_callback":
-                    self_handler.send_response(404)
-                    self_handler.end_headers()
-                    return
-
-                try:
-                    length = int(self_handler.headers.get("Content-Length", "0"))
-                    raw_body = self_handler.rfile.read(length).decode("utf-8")
-                    payload = json.loads(raw_body) if raw_body else {}
-                    query = urlencode({
-                        "api_key": payload.get("api_key", ""),
-                        "email": payload.get("email", ""),
-                        "name": payload.get("name", ""),
-                        "balance": str(payload.get("balance", 0)),
-                    })
-                    self_handler.path = f"/nanode_auth_callback?{query}"
-                    self_handler.do_GET()
-                except Exception:
-                    self_handler.send_response(400)
-                    self_handler.send_header("Content-Type", "text/plain; charset=utf-8")
-                    self_handler.end_headers()
-                    self_handler.wfile.write(b"Invalid Nanode login payload")
-
-            def log_message(self_handler, format, *args):
-                pass  # Silence HTTP logs
-
-        # ─── Start local server in background ────────────────
-        server = HTTPServer(('localhost', port), CallbackHandler)
-        BananaOTGoogleLogin._server = server
-
-        def _run_server():
-            try:
-                server.handle_request()  # Handle single request then stop
-            except Exception:
-                pass
-
-        thread = threading.Thread(target=_run_server, daemon=True)
-        thread.start()
-        BananaOTGoogleLogin._thread = thread
-
-        # ─── Open browser via api.nanode.tech ──────────────────
         login_query = urlencode({
-            "callback_port": str(port),
+            "session": session_id,
             "hwid": beta_api._get_hwid(),
         })
         login_url = f"https://api.nanode.tech/auth/google/login?{login_query}"
         webbrowser.open(login_url)
 
-        self.report({'INFO'}, "Browser opened — log in with Google and you'll be connected automatically!")
+        def _poll_loop():
+            deadline = time.monotonic() + 180.0
+            while not stop_event.is_set() and time.monotonic() < deadline:
+                stop_event.wait(1.5)
+                if stop_event.is_set():
+                    return
+                try:
+                    data = beta_api.poll_google_auth(session_id)
+                except Exception:
+                    continue
+                if data.get("status") != "ready":
+                    continue
+
+                api_key = str(data.get("api_key") or "")
+                email = str(data.get("email") or "")
+                name = str(data.get("name") or "")
+                balance = int(data.get("balance") or 0)
+                share_data = bool(data.get("share_render_data", False))
+                terms_ok = bool(data.get("terms_accepted", True))
+
+                if not api_key:
+                    return
+
+                def _save_credentials(
+                    _api_key=api_key,
+                    _email=email,
+                    _name=name,
+                    _balance=balance,
+                    _share_data=share_data,
+                    _terms_ok=terms_ok,
+                ):
+                    try:
+                        import sys
+                        pkg = sys.modules.get(__package__)
+                        prefs = bpy.context.preferences.addons.get(__package__)
+                        if prefs and hasattr(prefs.preferences, "beta_token"):
+                            prefs.preferences.beta_token = _api_key
+                            logger.info("API key saved automatically for %s", _email)
+                        if prefs and hasattr(prefs.preferences, "eu_format") and pkg is not None:
+                            prev = getattr(pkg, "_SYNCING_CONSENT", False)
+                            pkg._SYNCING_CONSENT = True
+                            try:
+                                prefs.preferences.eu_format = _share_data
+                            finally:
+                                pkg._SYNCING_CONSENT = prev
+
+                        save_credentials_file(_api_key, _email, _name)
+
+                        for scene in bpy.data.scenes:
+                            if hasattr(scene, "gemini_render"):
+                                scene.gemini_render.beta_balance = _balance
+                                scene.gemini_render.terms_hold = not _terms_ok
+
+                        for window in bpy.context.window_manager.windows:
+                            for area in window.screen.areas:
+                                area.tag_redraw()
+                    except Exception:
+                        logger.exception("Error saving credentials")
+
+                execute_in_main_thread(_save_credentials)
+                return
+
+        thread = threading.Thread(target=_poll_loop, daemon=True)
+        thread.start()
+        BananaOTGoogleLogin._thread = thread
+
+        self.report({'INFO'}, "Browser opened — sign in with Google and accept terms to connect automatically!")
         return {'FINISHED'}
+
+
+class BananaOTOpenConsent(Operator):
+    """Open Nanode Terms & Privacy Consent page in browser"""
+    bl_idname = "banana.open_consent"
+    bl_label = "Review Terms & Privacy"
+    bl_description = "Open the Nanode Terms & Privacy consent page to accept updated terms or change opt-in sharing"
+
+    def execute(self, context):
+        import webbrowser
+        from . import beta_api
+
+        props = getattr(context.scene, "gemini_render", None)
+        consent_url = (getattr(props, "consent_url", "") or "").strip() if props else ""
+        if not consent_url:
+            info = beta_api.get_credit_info()
+            consent_url = str(info.get("consent_url") or "")
+        if not consent_url:
+            consent_url = "https://nanode.tech/terms/"
+        webbrowser.open(consent_url)
+        self.report({'INFO'}, "Opened Nanode Terms & Privacy page in browser")
+        return {'FINISHED'}
+
+
+class BananaOTReportRenderIssue(Operator):
+    """Voluntarily send the last render snapshot to Nanode support to diagnose a problem"""
+    bl_idname = "banana.report_render_issue"
+    bl_label = "Report Render Issue"
+    bl_description = "Voluntarily send your last render input & output with a short note so we can diagnose an issue"
+
+    note: bpy.props.StringProperty(
+        name="What went wrong?",
+        description="Describe the issue (e.g. wrong depth, artifacts, timeout)",
+        default="",
+    )
+    confirm_send: bpy.props.BoolProperty(
+        name="I consent to share this single render input & output for troubleshooting",
+        default=False,
+    )
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=420)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="Send the last render to Nanode for debugging (optional):", icon='INFO')
+        layout.prop(self, "note")
+        layout.prop(self, "confirm_send")
+
+    def execute(self, context):
+        from . import beta_api
+
+        if not self.confirm_send:
+            self.report({'WARNING'}, "Please check the consent box to submit this render report")
+            return {'CANCELLED'}
+        try:
+            res = beta_api.report_render_issue(self.note.strip() or "Render issue report")
+            rid = res.get("report_id", "")
+            self.report({'INFO'}, f"Thank you! Render report #{rid} sent.")
+            return {'FINISHED'}
+        except beta_api.BetaAPIError as exc:
+            self.report({'ERROR'}, f"Could not send report: {exc.message}")
+            return {'CANCELLED'}
 
 
 class BananaOTLogout(Operator):

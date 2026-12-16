@@ -44,12 +44,20 @@ def _get_hwid() -> str:
 
 
 def _get_eu_format() -> bool:
-    """Check if the user consented to European format data collection."""
+    """Check if the user explicitly opted into server-side render storage (OFF by default)."""
     import bpy
     prefs = bpy.context.preferences.addons.get(__package__)
     if prefs and hasattr(prefs.preferences, "eu_format"):
-        return prefs.preferences.eu_format
-    return True
+        return bool(prefs.preferences.eu_format)
+    return False
+
+
+# In-memory snapshot of last render (never sent unless user clicks "Report Render Issue")
+_last_render_snapshot: dict = {}
+
+
+def get_last_render_snapshot() -> dict:
+    return dict(_last_render_snapshot)
 
 
 def _encode_file(path: Optional[str]) -> Optional[str]:
@@ -87,6 +95,14 @@ def _execute_json_request(req, timeout: int) -> dict:
             detail = body.get("detail", str(e))
         except ValueError:
             detail = str(e)
+        if e.code == 451 and isinstance(detail, dict) and detail.get("code") == "TERMS_HOLD":
+            _apply_consent_state_to_ui(
+                terms_accepted=False,
+                consent_url=str(detail.get("consent_url") or ""),
+                share_render_data=None,
+            )
+            msg = str(detail.get("message") or "Please accept the updated Nanode Terms to continue.")
+            raise BetaAPIError(451, msg)
         raise BetaAPIError(e.code, detail)
     except URLError as e:
         raise BetaAPIError(0, f"Cannot connect to server: {e.reason}")
@@ -214,6 +230,7 @@ def generate(
         "height": height,
         "hwid": hwid,
         "eu_format": _get_eu_format(),
+        "share_render_data": _get_eu_format(),
         "addon_version": addon_version,
         "blender_version": blender_version,
         "is_smart_points": is_smart_points,
@@ -230,6 +247,15 @@ def generate(
     image_bytes = base64.b64decode(resp["image"])
     generation_id = resp.get("generation_id", 0)
     balance = resp.get("balance", 0)
+
+    # Keep local in-memory snapshot solely for optional user-initiated "Report Render Issue"
+    _last_render_snapshot.clear()
+    _last_render_snapshot.update({
+        "model": model,
+        "gen_type": gen_type,
+        "input_b64": input_b64,
+        "output_b64": resp["image"],
+    })
 
     print(f"[BETA API] Generation #{generation_id} received, balance: {balance}")
     return image_bytes, generation_id, balance
@@ -373,8 +399,93 @@ def get_balance_info() -> dict:
         return {"balance": -1, "feedback_given": False}
 
 
+def _apply_consent_state_to_ui(
+    terms_accepted: Optional[bool],
+    consent_url: str = "",
+    share_render_data: Optional[bool] = None,
+) -> None:
+    """Safely sync server consent state to Blender scene props & prefs on the main thread."""
+    try:
+        from .threading_utils import execute_in_main_thread
+
+        def _update():
+            import sys
+            import bpy
+            pkg = sys.modules.get(__package__)
+            if share_render_data is not None and pkg is not None:
+                prefs = bpy.context.preferences.addons.get(__package__)
+                if prefs and hasattr(prefs.preferences, "eu_format"):
+                    prev = getattr(pkg, "_SYNCING_CONSENT", False)
+                    pkg._SYNCING_CONSENT = True
+                    try:
+                        prefs.preferences.eu_format = bool(share_render_data)
+                    finally:
+                        pkg._SYNCING_CONSENT = prev
+            for scene in bpy.data.scenes:
+                if hasattr(scene, "gemini_render"):
+                    if terms_accepted is not None:
+                        scene.gemini_render.terms_hold = not bool(terms_accepted)
+                    if consent_url:
+                        scene.gemini_render.consent_url = consent_url
+            for window in bpy.context.window_manager.windows:
+                for area in window.screen.areas:
+                    area.tag_redraw()
+
+        execute_in_main_thread(_update)
+    except Exception:
+        pass
+
+
+def poll_google_auth(session_id: str) -> dict:
+    """Poll server for completed Google OAuth login (zero localhost issues)."""
+    query = urlencode({"session": session_id})
+    return _get(f"/auth/google/poll?{query}", timeout=10)
+
+
+def sync_consent(share_render_data: bool, accept_terms: bool = False) -> dict:
+    """Sync opt-in render sharing toggle to the user's Nanode account."""
+    token = _get_token()
+    if not token:
+        return {"ok": False}
+    try:
+        return _post(
+            "/api/user/consent",
+            {
+                "token": token,
+                "share_render_data": bool(share_render_data),
+                "accept_terms": bool(accept_terms),
+                "hwid": _get_hwid(),
+            },
+            timeout=10,
+        )
+    except BetaAPIError as exc:
+        print(f"[BETA API] Consent sync failed: {exc.message}")
+        return {"ok": False}
+
+
+def report_render_issue(note: str) -> dict:
+    """Explicitly send the last render snapshot + user note when user clicks 'Report Render Issue'."""
+    token = _get_token()
+    if not token:
+        raise BetaAPIError(401, "Sign in with Nanode first to report a render issue.")
+    snap = get_last_render_snapshot()
+    return _post(
+        "/api/report-render",
+        {
+            "token": token,
+            "model": snap.get("model", ""),
+            "gen_type": snap.get("gen_type", ""),
+            "note": note,
+            "input_image": snap.get("input_b64"),
+            "output_image": snap.get("output_b64"),
+            "hwid": _get_hwid(),
+        },
+        timeout=30,
+    )
+
+
 def get_credit_info() -> dict:
-    """Get full balance info including user_type, pricing, store_url."""
+    """Get full balance info including user_type, pricing, store_url, and consent sync."""
     token = _get_token()
     if not token:
         return {"balance": -1, "user_type": "unknown"}
@@ -382,6 +493,12 @@ def get_credit_info() -> dict:
     try:
         query = urlencode({"token": token, "hwid": _get_hwid()})
         resp = _get(f"/api/balance?{query}")
+        if "terms_accepted" in resp or "share_render_data" in resp:
+            _apply_consent_state_to_ui(
+                terms_accepted=resp.get("terms_accepted"),
+                consent_url=str(resp.get("consent_url") or ""),
+                share_render_data=resp.get("share_render_data"),
+            )
         return resp
     except BetaAPIError:
         return {"balance": -1, "user_type": "unknown"}

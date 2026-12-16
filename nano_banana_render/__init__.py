@@ -1,4 +1,4 @@
-ADDON_VERSION = (2, 9, 5)
+ADDON_VERSION = (2, 9, 6)
 
 bl_info = {
     "name": "Nanode AI Render Engine",
@@ -14,7 +14,7 @@ bl_info = {
 
 # Build number — increment this for hotfix releases without changing bl_info["version"].
 # The updater checks both version AND build number, so users get prompted even for same-version fixes.
-BUILD_NUMBER = 19
+BUILD_NUMBER = 20
 # Blender version compatibility helpers
 def get_blender_version():
     """Get Blender version as tuple (major, minor, patch)"""
@@ -125,6 +125,25 @@ def get_hwid_stable() -> str:
         raw_id = str(uuid.getnode())
     return hashlib.sha256(raw_id.encode('utf-8')).hexdigest()[:16]
 
+_SYNCING_CONSENT = False
+
+
+def _on_share_data_update(self, context):
+    """Sync opt-in render sharing toggle to Nanode web account (non-blocking)."""
+    if _SYNCING_CONSENT:
+        return
+    token = (getattr(self, "beta_token", "") or "").strip()
+    if not auth_utils.is_nanode_token(token):
+        return
+    import threading
+    share_val = bool(self.eu_format)
+    threading.Thread(
+        target=beta_api.sync_consent,
+        args=(share_val,),
+        daemon=True,
+    ).start()
+
+
 class NanoBananaPreferences(AddonPreferences):
     bl_idname = __name__
 
@@ -136,9 +155,14 @@ class NanoBananaPreferences(AddonPreferences):
     )
     
     eu_format: BoolProperty(
-        name="Allow sending generation data to improve Nanode",
-        description="When enabled, your generation parameters are sent to our server for additional processing. Your personal API keys remain only on your device and are never transmitted.",
-        default=True,
+        name="Share render inputs & outputs to improve Nanode (Opt-In)",
+        description=(
+            "Optional (OFF by default). When enabled, your viewport render, depth map, and result "
+            "may be stored on Nanode servers to diagnose issues and improve quality. "
+            "Synced with your Nanode web account. Leave unchecked for private no-store cloud rendering."
+        ),
+        default=False,
+        update=_on_share_data_update,
     )
 
     enable_render_animation: BoolProperty(
@@ -204,8 +228,15 @@ class NanoBananaPreferences(AddonPreferences):
         ui_box.prop(self, "enable_render_animation")
 
         privacy_box = layout.box()
-        privacy_box.label(text="Privacy & Data Collection:", icon='LOCKED')
+        privacy_box.label(text="Cloud Data & Privacy (Opt-In):", icon='LOCKED')
+        col = privacy_box.column(align=True)
+        col.scale_y = 0.85
+        col.label(text="Cloud renders transmit your viewport/Eevee image, depth map,")
+        col.label(text="and prompt to api.nanode.tech / Google Gemini (.blend is never sent).")
+        col.label(text="Server-side storage of renders is OFF by default (strict opt-in).")
         privacy_box.prop(self, "eu_format")
+        if is_nanode:
+            privacy_box.operator("banana.open_consent", text="Review Terms & Privacy Consent", icon='URL')
 
 
 # Registration - Core classes first
@@ -238,6 +269,8 @@ core_classes = (
     operators.GeminiOTValidateApiKey,
     operators.GeminiOTOpenPreferences,
     operators.BananaOTSendFeedback,
+    operators.BananaOTOpenConsent,
+    operators.BananaOTReportRenderIssue,
     operators.BananaOTRateGeneration,
     operators.BananaOTRefreshBalance,
     operators.BananaOTToggleFeedback,

@@ -470,6 +470,17 @@ class GeminiRenderProperties(PropertyGroup):
         default="",
     )
 
+    terms_hold: BoolProperty(
+        name="Terms Consent Required",
+        description="Account is on hold until updated Terms & Privacy Policy (2026-12-16) are accepted",
+        default=False,
+    )
+
+    consent_url: StringProperty(
+        name="Consent URL",
+        default="",
+    )
+
 
 # ─── Main Panel (like Render settings header in Cycles) ───
 
@@ -589,11 +600,23 @@ class BananaPTRenderPanel(Panel):
             status_icon = 'TIME' if props.is_rendering else 'INFO'
             box.label(text=props.status_text, icon=status_icon)
 
+        # Terms update hold banner (2026-12-16)
+        if getattr(props, "terms_hold", False):
+            hold_box = layout.box()
+            hold_box.alert = True
+            hold_box.label(text="Action Required: Updated Terms (2026-12-16)", icon='ERROR')
+            hold_box.operator("banana.open_consent", text="Review & Accept Terms", icon='URL')
+
         # Direct AI Render button (same operator as F12)
         layout.separator()
         render_row = layout.row()
         render_row.scale_y = 1.4
         render_row.operator("banana.ai_render", text="AI Render (F12)", icon='RENDER_STILL')
+
+        # Unobtrusive bottom utility row: Report Render Issue (explicit opt-in)
+        report_row = layout.row()
+        report_row.scale_y = 0.85
+        report_row.operator("banana.report_render_issue", text="Report Render Issue", icon='HELP')
 
 
 # ─── Prompt Sub-panel ───
