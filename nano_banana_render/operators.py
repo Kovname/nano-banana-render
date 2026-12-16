@@ -1047,10 +1047,10 @@ class BananaOTOpenConsent(Operator):
 
 
 class BananaOTReportRenderIssue(Operator):
-    """Voluntarily send the last render snapshot to Nanode support to diagnose a problem"""
+    """Voluntarily send current session renders to Nanode support to diagnose a problem"""
     bl_idname = "banana.report_render_issue"
     bl_label = "Report Render Issue"
-    bl_description = "Voluntarily send your last render input & output with a short note so we can diagnose an issue"
+    bl_description = "Voluntarily attach renders from this session with a note so we can diagnose an issue"
 
     note: bpy.props.StringProperty(
         name="What went wrong?",
@@ -1058,33 +1058,60 @@ class BananaOTReportRenderIssue(Operator):
         default="",
     )
     confirm_send: bpy.props.BoolProperty(
-        name="I consent to share this single render input & output for troubleshooting",
+        name="I consent to attach this session's renders for troubleshooting",
         default=False,
     )
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self, width=420)
+        return context.window_manager.invoke_props_dialog(self, width=440)
 
     def draw(self, context):
+        from . import beta_api
+        count = len(beta_api.get_session_renders())
         layout = self.layout
-        layout.label(text="Send the last render to Nanode for debugging (optional):", icon='INFO')
+        if count > 0:
+            layout.label(text=f"Attach {count} render(s) from this session with your report:", icon='INFO')
+        else:
+            layout.label(text="Send a render issue note to Nanode support:", icon='INFO')
         layout.prop(self, "note")
         layout.prop(self, "confirm_send")
 
     def execute(self, context):
+        import threading
         from . import beta_api
+        from .threading_utils import execute_in_main_thread
 
         if not self.confirm_send:
-            self.report({'WARNING'}, "Please check the consent box to submit this render report")
+            self.report({'WARNING'}, "Please check the consent box to submit this report")
             return {'CANCELLED'}
-        try:
-            res = beta_api.report_render_issue(self.note.strip() or "Render issue report")
-            rid = res.get("report_id", "")
-            self.report({'INFO'}, f"Thank you! Render report #{rid} sent.")
-            return {'FINISHED'}
-        except beta_api.BetaAPIError as exc:
-            self.report({'ERROR'}, f"Could not send report: {exc.message}")
-            return {'CANCELLED'}
+
+        note_text = self.note.strip() or "Render issue report"
+
+        def _worker():
+            try:
+                res = beta_api.report_render_issue(note_text)
+                rid = res.get("report_id", "")
+                attached = len(res.get("attached_generations") or [])
+                msg = f"Report #{rid} sent ({attached} render(s) attached)"
+                execute_in_main_thread(lambda _m=msg: _set_panel_status(_m))
+            except beta_api.BetaAPIError as exc:
+                err_msg = f"Report failed: {exc.message}"
+                execute_in_main_thread(lambda _m=err_msg: _set_panel_status(_m))
+            except Exception as exc:
+                err_msg = f"Report error: {exc}"
+                execute_in_main_thread(lambda _m=err_msg: _set_panel_status(_m))
+
+        def _set_panel_status(text):
+            for scene in bpy.data.scenes:
+                if hasattr(scene, "gemini_render"):
+                    scene.gemini_render.status_text = text
+            for window in bpy.context.window_manager.windows:
+                for area in window.screen.areas:
+                    area.tag_redraw()
+
+        threading.Thread(target=_worker, daemon=True).start()
+        self.report({'INFO'}, "Sending render issue report in background...")
+        return {'FINISHED'}
 
 
 class BananaOTLogout(Operator):

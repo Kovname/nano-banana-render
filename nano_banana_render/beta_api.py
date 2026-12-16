@@ -52,12 +52,19 @@ def _get_eu_format() -> bool:
     return False
 
 
-# In-memory snapshot of last render (never sent unless user clicks "Report Render Issue")
-_last_render_snapshot: dict = {}
+# In-memory rolling list of current session renders (never sent unless user clicks "Report Render Issue")
+_session_renders: list = []
+_MAX_SESSION_RENDERS = 10
 
 
-def get_last_render_snapshot() -> dict:
-    return dict(_last_render_snapshot)
+def get_session_renders() -> list:
+    return list(_session_renders)
+
+
+def _record_session_render(entry: dict) -> None:
+    _session_renders.append(entry)
+    if len(_session_renders) > _MAX_SESSION_RENDERS:
+        del _session_renders[: len(_session_renders) - _MAX_SESSION_RENDERS]
 
 
 def _encode_file(path: Optional[str]) -> Optional[str]:
@@ -241,20 +248,38 @@ def generate(
         data["image_task"] = image_task
 
     print(f"[BETA API] Sending generation request ({gen_type}, model={model}, bg={background or 'default'}, task={image_task or 'default'})")
-    resp = _post("/generate", data, timeout=240)
+    try:
+        resp = _post("/generate", data, timeout=240)
+    except BetaAPIError:
+        _record_session_render({
+            "generation_id": 0,
+            "model": model,
+            "gen_type": gen_type,
+            "prompt": prompt,
+            "user_prompt": user_prompt,
+            "input_image": input_b64,
+            "reference_image": ref_b64,
+            "mask_image": mask_b64,
+            "output_image": None,
+        })
+        raise
 
     # Decode the returned image
     image_bytes = base64.b64decode(resp["image"])
     generation_id = resp.get("generation_id", 0)
     balance = resp.get("balance", 0)
 
-    # Keep local in-memory snapshot solely for optional user-initiated "Report Render Issue"
-    _last_render_snapshot.clear()
-    _last_render_snapshot.update({
+    # Keep local in-memory session history solely for optional user-initiated "Report Render Issue"
+    _record_session_render({
+        "generation_id": generation_id,
         "model": model,
         "gen_type": gen_type,
-        "input_b64": input_b64,
-        "output_b64": resp["image"],
+        "prompt": prompt,
+        "user_prompt": user_prompt,
+        "input_image": input_b64,
+        "reference_image": ref_b64,
+        "mask_image": mask_b64,
+        "output_image": resp["image"],
     })
     _apply_consent_state_to_ui(terms_accepted=True)
 
@@ -465,23 +490,20 @@ def sync_consent(share_render_data: bool, accept_terms: bool = False) -> dict:
 
 
 def report_render_issue(note: str) -> dict:
-    """Explicitly send the last render snapshot + user note when user clicks 'Report Render Issue'."""
+    """Explicitly send all current-session renders + user note when user clicks 'Report Render Issue'."""
     token = _get_token()
     if not token:
         raise BetaAPIError(401, "Sign in with Nanode first to report a render issue.")
-    snap = get_last_render_snapshot()
+    items = get_session_renders()
     return _post(
         "/api/report-render",
         {
             "token": token,
-            "model": snap.get("model", ""),
-            "gen_type": snap.get("gen_type", ""),
             "note": note,
-            "input_image": snap.get("input_b64"),
-            "output_image": snap.get("output_b64"),
+            "items": items,
             "hwid": _get_hwid(),
         },
-        timeout=30,
+        timeout=90,
     )
 
 
