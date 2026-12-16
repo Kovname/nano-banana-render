@@ -256,6 +256,7 @@ def generate(
         "input_b64": input_b64,
         "output_b64": resp["image"],
     })
+    _apply_consent_state_to_ui(terms_accepted=True)
 
     print(f"[BETA API] Generation #{generation_id} received, balance: {balance}")
     return image_bytes, generation_id, balance

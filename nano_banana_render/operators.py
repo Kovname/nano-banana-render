@@ -1000,12 +1000,16 @@ class BananaOTGoogleLogin(Operator):
 
 
 class BananaOTOpenConsent(Operator):
-    """Open Nanode Terms & Privacy Consent page in browser"""
+    """Open Nanode Terms & Privacy Consent page in browser and auto-sync when accepted"""
     bl_idname = "banana.open_consent"
     bl_label = "Review Terms & Privacy"
     bl_description = "Open the Nanode Terms & Privacy consent page to accept updated terms or change opt-in sharing"
 
+    _poll_stop = None
+
     def execute(self, context):
+        import threading
+        import time
         import webbrowser
         from . import beta_api
 
@@ -1017,7 +1021,28 @@ class BananaOTOpenConsent(Operator):
         if not consent_url:
             consent_url = "https://nanode.tech/terms/"
         webbrowser.open(consent_url)
-        self.report({'INFO'}, "Opened Nanode Terms & Privacy page in browser")
+
+        # Auto-poll until user accepts updated Terms so the hold banner clears automatically
+        if BananaOTOpenConsent._poll_stop is not None:
+            BananaOTOpenConsent._poll_stop.set()
+        stop_ev = threading.Event()
+        BananaOTOpenConsent._poll_stop = stop_ev
+
+        def _watch_consent():
+            deadline = time.monotonic() + 180.0
+            while not stop_ev.is_set() and time.monotonic() < deadline:
+                stop_ev.wait(2.0)
+                if stop_ev.is_set():
+                    return
+                try:
+                    info = beta_api.get_credit_info()
+                    if info.get("terms_accepted"):
+                        return
+                except Exception:
+                    continue
+
+        threading.Thread(target=_watch_consent, daemon=True).start()
+        self.report({'INFO'}, "Opened Nanode Terms & Privacy page — Blender will update automatically once accepted")
         return {'FINISHED'}
 
 

@@ -11,7 +11,7 @@
 [Discussions](https://github.com/Kovname/nano-banana-render/discussions) |
 [Issues](https://github.com/Kovname/nano-banana-render/issues)
 
-[![Version](https://img.shields.io/badge/version-2.9.5-ffc400?style=flat-square)](https://github.com/Kovname/nano-banana-render/releases)
+[![Version](https://img.shields.io/badge/version-2.9.6-ffc400?style=flat-square)](https://github.com/Kovname/nano-banana-render/releases)
 [![Nano Banana 3](https://img.shields.io/badge/Nano%20Banana%203-8K%20%2B%20RGBA%20Alpha-ffc400?style=flat-square)](https://nanode.tech/docs/#image-rendering)
 [![Gemini Omni 1.2](https://img.shields.io/badge/Gemini%20Omni-1.2%20Flash-4285f4?style=flat-square&logo=google&logoColor=white)](https://nanode.tech/docs/#omni-engine)
 [![Blender](https://img.shields.io/badge/Blender-4.5%20%E2%80%93%205.2-f5792a?style=flat-square&logo=blender&logoColor=white)](https://www.blender.org/)
@@ -20,8 +20,8 @@
 
 </div>
 
-> **Nanode v2.9.5 is live!**
-> Brings a real-time **60 FPS GPU render & reveal effect** (toggleable in Preferences), **1:1 OCIO color-managed `Render Result`** matching `AgX`/`Filmic`, **zero-jump full-screen render window swapping**, **Blender 5.2 Extension support**, and major **backend security & reliability upgrades** — built on Google's **`gemini-nano-banana-3`** (`8K` + native RGBA alpha) and **`gemini-omni-1.2-flash`**.
+> **Nanode v2.9.6 is live (Minor Auth & Privacy Update for v2.9)!**
+> Upgrades Google sign-in to **zero-localhost server polling** (works across all browsers & OSes), makes server-side render storage **strictly opt-in (Private by default)** with 2-way web/Blender sync, adds an optional **Report Render Issue** button, and builds on all **v2.9 / v2.9.5** features — including **Nano Banana 3 (`8K` + native RGBA alpha)**, **Gemini Omni 1.2 Flash**, **60 FPS GPU render & reveal effect**, **1:1 OCIO color matching**, and **Blender 4.5–5.2 Extension support**.
 
 Nanode turns Blender blockouts, Mist depth maps, Eevee renders, hand-painted lighting masks, and animation guides into finished AI-assisted images and videos. It runs as native Blender render engines and editor panels, so generated renders, RGBA cutouts, textures, and video strips stay right inside your scene, Render History, Image Editor, and Video Sequencer.
 
@@ -48,6 +48,14 @@ Live captures of Nanode's real-time 60 FPS GPU shader & top-to-bottom reveal wav
     <td>Flat Eevee viewport product shot flows seamlessly into sunlit botanical lighting while keeping every capsule locked.</td>
   </tr>
 </table>
+
+---
+
+## What's New in 2.9.6 (Minor Privacy & Auth Update)
+
+- **Zero-Localhost Web Authentication**: replaced local `localhost` HTTP callbacks with one-time server session polling so Google login works reliably in Chrome, Firefox, Brave, and Safari on Windows, macOS, and Linux without browser Private Network Access or firewall blocks.
+- **Strict Opt-In Render Storage (Private by Default)**: server-side render storage is now OFF by default (`Private` mode) with a clear cloud-processing disclaimer, synchronized 2-way between Blender Add-on Preferences and your account on `nanode.tech/pricing`.
+- **Voluntary "Report Render Issue" Button**: subtle utility button at the bottom of the Nanode panel lets you explicitly share a single problematic render with a note for troubleshooting.
 
 ---
 
