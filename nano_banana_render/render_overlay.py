@@ -72,6 +72,9 @@ _state: dict = {
     "reveal_mode": 0,          # 0 = waiting hologram, 1 = hold before frame, 2 = top->bottom reveal
     "hold_start_time": 0.0,
     "reveal_start_time": 0.0,
+    "reveal_armed": False,     # absorbs first-frame 4K/8K texture upload hitch before motion starts
+    "reveal_progress": 0.0,    # dt-clamped silky 0..1 progress (zero stutter/teleport)
+    "last_reveal_draw_time": 0.0,
     "raw_depth_2d": None,      # cached (h, w) float32 closeness in [0, 1] for live pre-pass rebuild
     "cached_depth_aspect": 0.0,
     "prepass_key": None,       # (round(blur, 2), round(fg_bias, 3), round(normal_strength, 2))
@@ -262,24 +265,42 @@ void main() {
     }
 
     // ---- SMOOTH TOP-TO-BOTTOM HOLOGRAPHIC REVEAL WAVE (u_reveal in [0.0, 1.0]) ----
+    // Uses the EXACT same pearl-silver + prismatic cyan/magenta/gold halftone palette (zero color jump!)
     float rev = clamp(u_reveal, 0.0, 1.0);
     float prog = rev * rev * (3.0 - 2.0 * rev);
-    float baseSweepY = mix(1.16, -0.18, prog);
+    float baseSweepY = mix(1.14, -0.16, prog);
 
-    float frontCurve = 0.045 * sin(v_uv.x * 3.8 - t * 1.6)
-                     - 0.032 * smoothDepth
-                     + 0.018 * N.y;
+    float frontCurve = 0.042 * sin(v_uv.x * 3.6 - t * 1.35)
+                     - 0.028 * smoothDepth
+                     + 0.016 * N.y;
     float waveFrontY = baseSweepY + frontCurve;
     float signedY = v_uv.y - waveFrontY;
 
-    float belowMask = 1.0 - smoothstep(-0.048, 0.056, signedY);
+    float belowMask = 1.0 - smoothstep(-0.055, 0.062, signedY);
 
-    float waveIO = smoothstep(0.0, 0.08, rev) * smoothstep(1.0, 0.84, rev);
-    float crestEnv = (exp(-pow(signedY * 12.0, 2.0)) * 1.15
-                    + exp(-pow(max(signedY, 0.0) * 6.5, 2.0)) * 0.55) * waveIO;
-    float cDot = microDot(px, u_dot_scale, mix(0.08, 0.38, clamp(crestEnv, 0.0, 1.0)));
-    vec3 crestColor = mix(vec3(0.55, 0.92, 1.00), vec3(1.00, 0.80, 0.34), 0.5 + 0.5 * sin(v_uv.x * 4.5 + t));
-    vec3 sweepGlow = crestColor * crestEnv * (0.28 + 0.72 * cDot) * u_effect_opacity;
+    // Same 3-channel prismatic dispersion along the reveal wave front (seamless match to waiting effect!)
+    float waveIO = smoothstep(0.0, 0.09, rev) * smoothstep(1.0, 0.84, rev);
+    float cShift = u_dispersion * 0.014;
+    float cR = (exp(-pow((signedY - cShift) * 11.5, 2.0)) * 1.05
+              + exp(-pow(max(signedY - cShift, 0.0) * 6.2, 2.0)) * 0.45) * waveIO;
+    float cG = (exp(-pow( signedY           * 11.5, 2.0)) * 1.05
+              + exp(-pow(max(signedY,          0.0) * 6.2, 2.0)) * 0.45) * waveIO;
+    float cB = (exp(-pow((signedY + cShift) * 11.5, 2.0)) * 1.05
+              + exp(-pow(max(signedY + cShift, 0.0) * 6.2, 2.0)) * 0.45) * waveIO;
+
+    float crR = mix(0.06, 0.36, smoothstep(0.03, 0.95, cR));
+    float crG = mix(0.06, 0.36, smoothstep(0.03, 0.95, cG));
+    float crB = mix(0.06, 0.36, smoothstep(0.03, 0.95, cB));
+
+    float cdR = microDot(px + dotShiftPx, u_dot_scale, crR);
+    float cdG = microDot(px,              u_dot_scale, crG);
+    float cdB = microDot(px - dotShiftPx, u_dot_scale, crB);
+
+    vec3 crestDots = (tintR * (cdR * cR * smoothstep(0.025, 0.20, cR))
+                   +  tintG * (cdG * cG * smoothstep(0.025, 0.20, cG))
+                   +  tintB * (cdB * cB * smoothstep(0.025, 0.20, cB))) * 0.62;
+    vec3 crestSheen = pow(clamp(vec3(cR, cG, cB) * 0.78, 0.0, 1.0), vec3(1.55)) * 0.26;
+    vec3 sweepGlow = (crestDots + crestSheen) * (0.35 + 0.65 * frameSoft) * u_effect_opacity;
 
     vec3 outRgb = finalWaiting * belowMask + sweepGlow;
     float outAlpha = clamp(belowMask, 0.0, 1.0);
@@ -693,14 +714,19 @@ def _matches_target_image(img) -> bool:
     return bool(name and name in _state["target_image_names"])
 
 
-def _compute_reveal_uniform() -> float:
+def _get_reveal_uniform() -> float:
+    """Return smooth 0..1 reveal progress; first draw call disarms the 1-frame upload warm-up."""
     mode = _state["reveal_mode"]
     if mode == 0:
         return -1.0
     if mode == 1:
         return 0.0
-    elapsed = time.perf_counter() - _state["reveal_start_time"]
-    return max(0.0, min(1.0, elapsed / _REVEAL_DURATION))
+    if _state["reveal_armed"]:
+        _state["reveal_armed"] = False
+        _state["last_reveal_draw_time"] = time.perf_counter()
+        _state["reveal_progress"] = 0.0
+        return 0.0
+    return float(_state["reveal_progress"])
 
 
 def _draw_callback():
@@ -747,7 +773,7 @@ def _draw_callback():
             return
 
         mvp = gpu.matrix.get_projection_matrix() @ gpu.matrix.get_model_view_matrix()
-        reveal_val = _compute_reveal_uniform()
+        reveal_val = _get_reveal_uniform()
 
         gpu.state.blend_set("ALPHA_PREMULT")
         shader.bind()
@@ -807,10 +833,15 @@ def _redraw_timer():
         _deactivate_now_main_thread()
         _state["timer_registered"] = False
         return None
-    if mode == 2 and (now - _state["reveal_start_time"]) >= _REVEAL_DURATION + 0.04:
-        _deactivate_now_main_thread()
-        _state["timer_registered"] = False
-        return None
+    if mode == 2:
+        if not _state["reveal_armed"] and _state["last_reveal_draw_time"] > 0.0:
+            dt = max(0.0, min(now - _state["last_reveal_draw_time"], 1.0 / 30.0))
+            _state["last_reveal_draw_time"] = now
+            _state["reveal_progress"] = min(1.0, _state["reveal_progress"] + dt / _REVEAL_DURATION)
+        if _state["reveal_progress"] >= 1.0 or (now - _state["reveal_start_time"]) >= _REVEAL_DURATION + 2.5:
+            _deactivate_now_main_thread()
+            _state["timer_registered"] = False
+            return None
 
     _tag_image_editors_redraw()
     return _FPS_INTERVAL
@@ -951,6 +982,9 @@ def trigger_reveal_transition(
             _state["target_image_names"] = set(target_image_names)
         _state["match_render_result"] = bool(match_render_result)
         _state["reveal_start_time"] = time.perf_counter()
+        _state["reveal_armed"] = True
+        _state["reveal_progress"] = 0.0
+        _state["last_reveal_draw_time"] = 0.0
         _state["reveal_mode"] = 2
         if not _state["timer_registered"]:
             _state["timer_registered"] = True
