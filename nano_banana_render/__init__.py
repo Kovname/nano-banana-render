@@ -29,7 +29,7 @@ def is_blender_5():
 import bpy
 from bpy.app.handlers import persistent
 from bpy.types import AddonPreferences
-from bpy.props import StringProperty, BoolProperty
+from bpy.props import StringProperty, BoolProperty, FloatProperty, EnumProperty
 
 # Reload modules for development
 if "bpy" in locals():
@@ -167,8 +167,96 @@ class NanoBananaPreferences(AddonPreferences):
 
     enable_render_animation: BoolProperty(
         name="Render Preview Animation (60 FPS GPU)",
-        description="Show the real-time contour & depth-aware GPU aura overlay over Render Result while AI generates. Disable for minimal GPU load or a static preview.",
+        description="Show the real-time depth-aware holographic halftone GPU overlay over Render Result while AI generates. Disable for minimal GPU load or a static preview.",
         default=True,
+    )
+
+    show_effect_tuning: BoolProperty(
+        name="Shader Controls & Debug View",
+        description="Expand live holographic halftone shader tuning parameters and debug views",
+        default=False,
+    )
+
+    effect_debug_view: EnumProperty(
+        name="Debug View",
+        description="Switch shader visualization between Final, Smoothed Depth, Normals, and Effect Only",
+        items=[
+            ('FINAL', "Final", "Original render blended with holographic halftone wave"),
+            ('SMOOTH_DEPTH', "Smoothed Depth", "Inspect bilateral-smoothed depth map & foreground bias"),
+            ('NORMALS', "Normals", "Inspect wide-kernel 3D surface normals derived from depth"),
+            ('EFFECT_ONLY', "Effect Only", "Isolated holographic halftone + chromatic dispersion layer"),
+        ],
+        default='FINAL',
+    )
+
+    effect_depth_blur_radius: FloatProperty(
+        name="Depth Blur Radius",
+        description="Edge-preserving bilateral/guided depth smoothing radius (smoothness of 3D volume)",
+        default=6.0,
+        min=0.0,
+        max=20.0,
+        step=50,
+        precision=1,
+    )
+
+    effect_normal_strength: FloatProperty(
+        name="Normal Strength",
+        description="3D relief intensity of wide-kernel Scharr surface normals",
+        default=2.4,
+        min=0.2,
+        max=8.0,
+        step=10,
+        precision=2,
+    )
+
+    effect_depth_warp: FloatProperty(
+        name="Depth Warp",
+        description="How strongly the holographic light wave bends around 3D objects and normals",
+        default=0.75,
+        min=0.0,
+        max=2.5,
+        step=5,
+        precision=2,
+    )
+
+    effect_foreground_bias: FloatProperty(
+        name="Foreground Bias",
+        description="Depth threshold where the holographic highlight begins catching foreground objects",
+        default=0.18,
+        min=0.0,
+        max=0.85,
+        step=2,
+        precision=2,
+    )
+
+    effect_dot_scale: FloatProperty(
+        name="Dot Scale",
+        description="Screen-pixel pitch of the diagonal micro-lens halftone dot matrix",
+        default=6.5,
+        min=3.0,
+        max=18.0,
+        step=25,
+        precision=1,
+    )
+
+    effect_dispersion: FloatProperty(
+        name="Dispersion",
+        description="Prismatic R/G/B chromatic shift strength along surface normals",
+        default=0.55,
+        min=0.0,
+        max=2.0,
+        step=5,
+        precision=2,
+    )
+
+    effect_opacity: FloatProperty(
+        name="Effect Opacity",
+        description="Overall blend opacity of the highlight-safe Screen holographic layer",
+        default=0.85,
+        min=0.0,
+        max=1.0,
+        step=5,
+        precision=2,
     )
 
     hwid: StringProperty(
@@ -226,6 +314,20 @@ class NanoBananaPreferences(AddonPreferences):
         ui_box = layout.box()
         ui_box.label(text="Interface & Performance:", icon='SHADERFX')
         ui_box.prop(self, "enable_render_animation")
+        if self.enable_render_animation:
+            toggle_icon = 'TRIA_DOWN' if self.show_effect_tuning else 'TRIA_RIGHT'
+            ui_box.prop(self, "show_effect_tuning", icon=toggle_icon, emboss=False)
+            if self.show_effect_tuning:
+                tune = ui_box.box()
+                tune.prop(self, "effect_debug_view", text="Debug View")
+                col = tune.column(align=True)
+                col.prop(self, "effect_depth_blur_radius", slider=True)
+                col.prop(self, "effect_normal_strength", slider=True)
+                col.prop(self, "effect_depth_warp", slider=True)
+                col.prop(self, "effect_foreground_bias", slider=True)
+                col.prop(self, "effect_dot_scale", slider=True)
+                col.prop(self, "effect_dispersion", slider=True)
+                col.prop(self, "effect_opacity", slider=True)
 
         privacy_box = layout.box()
         privacy_box.label(text="Cloud Data & Privacy (Opt-In):", icon='LOCKED')

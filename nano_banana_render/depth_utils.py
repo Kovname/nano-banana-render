@@ -747,3 +747,58 @@ class DepthRenderer:
                 
         except Exception as e:
             raise DepthRenderError(f"Regular render failed: {str(e)}")
+
+    def _compute_auto_mist_range(self, scene, fallback_start: float, fallback_depth: float) -> tuple[float, float]:
+        """Estimate tight camera-space Z range for visible meshes so Eevee overlay depth never clips."""
+        try:
+            from mathutils import Vector
+
+            cam = getattr(scene, "camera", None)
+            if cam is None:
+                return fallback_start, fallback_depth
+            cam_inv = cam.matrix_world.inverted()
+            z_vals = []
+            for obj in scene.objects:
+                if obj.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META"}:
+                    continue
+                if obj.hide_render or obj.hide_viewport:
+                    continue
+                mw = obj.matrix_world
+                for corner in obj.bound_box:
+                    cam_pt = cam_inv @ (mw @ Vector(corner))
+                    depth_z = -float(cam_pt.z)
+                    if depth_z > 0.02:
+                        z_vals.append(depth_z)
+            if len(z_vals) < 2:
+                return fallback_start, fallback_depth
+            z_min = min(z_vals)
+            z_max = max(z_vals)
+            if z_max - z_min < 0.1:
+                return max(0.05, z_min * 0.6), max(2.0, z_min * 1.2)
+            auto_start = max(0.05, z_min * 0.88)
+            auto_depth = max(0.5, (z_max - auto_start) * 1.18)
+            return auto_start, auto_depth
+        except Exception:
+            return fallback_start, fallback_depth
+
+    def render_overlay_depth_map(
+        self,
+        scene,
+        mist_start: float,
+        mist_depth: float,
+        mist_falloff: str = 'LINEAR',
+        max_dim: int = 320,
+    ):
+        """Fast <=320px camera Mist depth capture for the holographic GPU overlay in Eevee/photo mode."""
+        orig_pct = scene.render.resolution_percentage
+        try:
+            base_max = max(int(scene.render.resolution_x), int(scene.render.resolution_y), 1)
+            target_pct = max(5, min(100, int(round((float(max_dim) / float(base_max)) * 100.0))))
+            scene.render.resolution_percentage = target_pct
+            auto_start, auto_depth = self._compute_auto_mist_range(scene, mist_start, mist_depth)
+            return self.render_depth_map_mist(scene, auto_start, auto_depth, mist_falloff)
+        except Exception as exc:
+            print(f"[NANO BANANA] Fast overlay depth capture skipped: {exc}")
+            return None
+        finally:
+            scene.render.resolution_percentage = orig_pct

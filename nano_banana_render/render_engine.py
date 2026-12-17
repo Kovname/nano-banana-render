@@ -449,15 +449,23 @@ class BananaOTRender(bpy.types.Operator):
         _pre_capture['temp_dir'] = None
         _pre_capture['debug_path'] = None
 
+        overlay_depth_path = None
+        enable_anim = bool(getattr(prefs.preferences, "enable_render_animation", True)) if prefs else True
+
         try:
             if props.render_mode == 'DEPTH':
                 print("[NANO BANANA] Pre-capturing depth map...")
                 path = depth_renderer.render_depth_map_mist(
                     scene, props.mist_start, props.mist_depth, props.mist_falloff
                 )
+                overlay_depth_path = path
             else:
                 print(f"[NANO BANANA] Pre-capturing EEVEE viewport (transparent={use_transparent_capture})...")
                 path = depth_renderer.render_regular_eevee(scene, transparent_background=use_transparent_capture)
+                if enable_anim:
+                    overlay_depth_path = depth_renderer.render_overlay_depth_map(
+                        scene, props.mist_start, props.mist_depth, props.mist_falloff, max_dim=320
+                    )
 
             _pre_capture['path'] = path
             _pre_capture['ready'] = True
@@ -479,13 +487,13 @@ class BananaOTRender(bpy.types.Operator):
         # --- Step 2: Activate 60 FPS GPU shader overlay (if enabled in Preferences) & trigger F12 render ---
         _render_view_state["result_ready"] = False
         pre_hwnds = set(_list_process_visible_hwnds_win32().keys())
-        enable_anim = bool(getattr(prefs.preferences, "enable_render_animation", True)) if prefs else True
         if enable_anim:
             render_overlay.start_overlay_main_thread(
                 path,
                 is_depth=(props.render_mode == 'DEPTH'),
                 target_image_names={"Render Result"},
                 match_render_result=True,
+                depth_image_path=overlay_depth_path,
             )
         try:
             render_res = bpy.ops.render.render('INVOKE_DEFAULT')
