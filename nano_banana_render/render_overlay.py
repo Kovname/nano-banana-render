@@ -99,6 +99,35 @@ void main() {
 """
 
 _FRAGMENT_SOURCE = """
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.23);
+    return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+        mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+        u.y
+    );
+}
+
+float fbm3(vec2 p) {
+    float v = 0.0;
+    float a = 0.54;
+    const mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < 3; i++) {
+        v += a * vnoise(p);
+        p = rot * p * 2.02 + vec2(1.7, 9.2);
+        a *= 0.48;
+    }
+    return v;
+}
+
 // Crisp, ultra-fine micro-lens halftone dot matrix (rotated 28 deg, zero chunky moire)
 float microLensDot(vec2 px, float pitch, float intensity) {
     const mat2 rot = mat2(0.882948, -0.469472, 0.469472, 0.882948);
@@ -107,61 +136,100 @@ float microLensDot(vec2 px, float pitch, float intensity) {
     vec2 cell = fract(g) - 0.5;
     float d = length(cell);
 
-    // Smoothly grows from pinpoint (0) in dark zones to crisp micro-dot (0.34) at wave crest
     float r = mix(0.02, 0.34, smoothstep(0.03, 0.92, intensity));
     float aa = clamp(0.85 / safePitch, 0.11, 0.24);
     float dotShape = 1.0 - smoothstep(max(0.0, r - aa), r + aa, d);
     return dotShape * smoothstep(0.02, 0.22, intensity);
 }
 
-// Single localized top-to-bottom holographic wave channel (NO periodic full-screen fill!)
-// Leaves clean empty photo above & below the wave while bending organically around 3D objects.
-float evalTopDownWaveChannel(
+// WAITING EFFECT: Silky domain-warped 3D aurora turbulence flowing AROUND objects & catching silhouettes
+// Zero sharp noise edges, strictly uses the single pre-baked volumeMap sample!
+float evalWaitingTurbulenceChannel(
+    vec2 p,
+    float smoothDepth,
+    float edgeMask,
+    vec3 N,
+    vec2 q,
+    float turb,
+    float t,
+    float chOffset,
+    float warpMul
+) {
+    vec2 windDir = normalize(vec2(0.92, 0.38));
+    vec2 tangent = vec2(-N.y, N.x);
+
+    // Foreground core mask: turbulence flows around objects & hugs silhouettes without flooding interiors
+    float fgStart = clamp(u_foreground_bias, 0.02, 0.78);
+    float fgCore = smoothstep(fgStart, min(1.0, fgStart + 0.42), smoothDepth);
+    float aroundMask = 1.0 - fgCore * 0.88;
+
+    // Smooth aerodynamic streamline bending around 3D obstacles via pre-baked wide normals
+    float slope = clamp(1.0 - N.z, 0.0, 1.0);
+    float deflect = (0.25 + 0.75 * max(edgeMask, slope)) * (u_depth_warp * warpMul);
+    float tanFlow = dot(windDir, tangent);
+    vec2 flowP = p
+               + tangent * (tanFlow * 0.28 * deflect)
+               + N.xy * (0.14 * deflect)
+               - windDir * (0.16 * smoothDepth * u_depth_warp * warpMul);
+
+    // Silky curved billowing aurora curtains (soft Gaussian ribbons, zero hard noise edges!)
+    float phase1 = dot(flowP, vec2(2.05, -1.35)) - t * (0.95 + chOffset * 0.45)
+                 + (turb - 0.5) * 3.4 + (q.x - 0.5) * 1.8
+                 - smoothDepth * (u_depth_warp * 1.45 * warpMul)
+                 + chOffset * 2.4;
+    float phase2 = dot(flowP, vec2(1.55, 1.45)) - t * (0.68 - chOffset * 0.30)
+                 - (turb - 0.5) * 2.6 + (q.y - 0.5) * 1.9
+                 + smoothDepth * (u_depth_warp * 0.75 * warpMul)
+                 - chOffset * 1.8;
+
+    float curtain1 = exp(-pow(sin(phase1) * 1.72, 2.0));
+    float curtain2 = exp(-pow(sin(phase2) * 1.95, 2.0)) * 0.62;
+    // Soft large-scale pocket mask so empty space breathes naturally (no flat full-screen dot fill!)
+    float pocket = smoothstep(0.28, 0.78, turb * 0.72 + q.x * 0.28);
+    float aurora = clamp((curtain1 * 0.90 + curtain2 * 0.55) * (0.35 + 0.65 * pocket), 0.0, 1.18);
+
+    // Layer A: Flowing turbulence in surrounding air
+    float surroundFlow = aurora * aroundMask;
+
+    // Layer B: Luminous silhouette & 3D contour catch where turbulence wraps around object edges
+    float fresnel = pow(slope, 1.45);
+    float silhouette = clamp(edgeMask * 0.90 + fresnel * 0.80, 0.0, 1.0);
+    float boundaryWeight = 1.0 - smoothstep(0.68, 0.96, fgCore) * 0.65;
+    float rimCatch = silhouette * (0.28 + 0.88 * aurora) * boundaryWeight * 0.92;
+
+    return clamp(surroundFlow + rimCatch, 0.0, 1.25);
+}
+
+// FINAL REVEAL WAVE ONLY: Single localized silky wave sweeping top -> bottom once to unveil AI result
+float evalRevealWaveChannel(
     vec2 uv,
     float smoothDepth,
     float edgeMask,
     vec3 N,
+    float turb,
     float sweepY,
     float t,
     float chOffset,
     float warpMul,
     float bandWidth
 ) {
-    // Foreground core mask: wave flows around objects & hugs silhouettes without flooding interiors
     float fgStart = clamp(u_foreground_bias, 0.02, 0.78);
     float fgCore = smoothstep(fgStart, min(1.0, fgStart + 0.42), smoothDepth);
-    float aroundMask = 1.0 - fgCore * 0.86;
 
-    // Gentle organic arch across X + 3D depth & normal deflection (zero harsh noise edges!)
-    float arch = 0.075 * sin(uv.x * 3.15 + t * 0.70 + chOffset * 5.0)
-               + 0.032 * cos(uv.x * 5.40 - t * 0.45 - chOffset * 4.0);
-    float depthBend = -smoothDepth * (u_depth_warp * 0.26 * warpMul)
-                    + N.y * (u_depth_warp * 0.11 * warpMul);
+    float arch = 0.055 * sin(uv.x * 3.15 + t * 0.70 + chOffset * 5.0)
+               + 0.032 * (turb - 0.5)
+               - smoothDepth * (u_depth_warp * 0.22 * warpMul)
+               + N.y * (u_depth_warp * 0.10 * warpMul);
 
-    float waveCenterY = sweepY + arch + depthBend + chOffset;
-    float dy = uv.y - waveCenterY;
-
-    // Localized silky Gaussian ribbon: fades cleanly to 0 outside the band (no full-screen plaster!)
+    float dy = uv.y - (sweepY + arch + chOffset);
     float coreRibbon = exp(-pow(dy / bandWidth, 2.0));
-    // Soft trailing tail behind the top->bottom wave for silky directional momentum
     float trailMask = smoothstep(-0.02, 0.05, dy);
-    float softTrail = exp(-pow(max(dy, 0.0) / (bandWidth * 1.95), 2.0)) * 0.42 * trailMask;
-    float ribbon = clamp(coreRibbon + softTrail, 0.0, 1.15);
+    float softTrail = exp(-pow(max(dy, 0.0) / (bandWidth * 1.95), 2.0)) * 0.44 * trailMask;
+    float ribbon = clamp(coreRibbon + softTrail, 0.0, 1.18);
 
-    // Layer A: Broad high-roughness specular sheen rolling over curved 3D geometry
-    vec3 L = normalize(vec3(0.22 * sin(t * 0.6 + chOffset * 8.0), 0.74, 0.64));
-    vec3 H = normalize(L + vec3(0.0, 0.0, 1.0));
-    float broadSpec = pow(max(dot(N, H), 0.0), 6.0) * 0.65 + pow(max(dot(N, H), 0.0), 14.0) * 0.35;
-    float surroundFlow = ribbon * (0.62 + 0.46 * broadSpec) * aroundMask;
-
-    // Layer B: Soft Fresnel + silhouette edge catch lingering gently as the wave passes an object
-    float fresnel = pow(clamp(1.0 - N.z, 0.0, 1.0), 1.55);
-    float rimEnv = exp(-pow((dy - 0.04) / (bandWidth * 1.55), 2.0));
-    float silhouette = clamp(edgeMask * 0.85 + fresnel * 0.75, 0.0, 1.0);
-    float boundaryWeight = 1.0 - smoothstep(0.68, 0.96, fgCore) * 0.65;
-    float rimCatch = silhouette * rimEnv * boundaryWeight * 0.85;
-
-    return clamp(surroundFlow + rimCatch, 0.0, 1.25);
+    float fresnel = pow(clamp(1.0 - N.z, 0.0, 1.0), 1.50);
+    float rimBoost = clamp(edgeMask * 0.80 + fresnel * 0.70, 0.0, 1.0) * (1.0 - smoothstep(0.68, 0.96, fgCore) * 0.55);
+    return clamp(ribbon * (0.85 + 0.35 * turb) + rimBoost * coreRibbon * 0.45, 0.0, 1.28);
 }
 
 // Highlight-safe Screen / Soft Additive blend over the original photo (preserves white highlights)
@@ -198,64 +266,67 @@ void main() {
 
     float t = u_time;
     vec2 rectSafe = max(abs(u_rect_size), vec2(1.0));
+    float aspect = rectSafe.x / rectSafe.y;
+    vec2 p = vec2(v_uv.x * aspect, v_uv.y);
     vec2 px = v_uv * rectSafe;
     float spread = clamp(u_dispersion, 0.0, 2.0);
-    float fadeIn = smoothstep(0.0, 0.28, t);
+    float fadeIn = smoothstep(0.0, 0.40, t);
+
+    // Shared 2-stage smooth domain-warped fluid turbulence (computed once, drives all 3 RGB channels!)
+    vec2 windDir = normalize(vec2(0.92, 0.38));
+    vec2 drift1 = windDir * (t * 0.42);
+    vec2 drift2 = vec2(windDir.x * 1.25, -windDir.y * 0.55) * (t * 0.36);
+    vec2 q = vec2(
+        fbm3(p * 1.65 - drift1 + vec2(0.0, 1.3)),
+        fbm3(p * 1.65 - drift1 + vec2(4.7, 2.6))
+    );
+    float turb = fbm3(p * 1.85 + (q - 0.5) * 2.15 - drift2);
 
     // Subtle 3D normal warp on micro-lens coordinates so dots curve organically over 3D silhouettes
     vec2 lensPx = px + N.xy * (u_depth_warp * 5.5);
 
-    // ---- TOP-TO-BOTTOM WAITING WAVE (glides smoothly top -> bottom every 2.5s) ----
-    float cycle = fract(t / 2.55);
-    // Slight ease so each pass enters smoothly from top and clears smoothly off bottom
-    float waitSweepY = mix(1.36, -0.36, cycle);
-    float chShift = 0.055 * spread;
+    // ---- 1. WAITING TURBULENCE (billowing 3D aurora catching objects, 3 prismatic channels) ----
+    float chSpread = 0.24 * spread;
+    float wR = evalWaitingTurbulenceChannel(p, smoothDepth, edgeMask, N, q, turb, t,  chSpread, 1.00 + 0.22 * spread);
+    float wG = evalWaitingTurbulenceChannel(p, smoothDepth, edgeMask, N, q, turb, t,  0.0,      1.00);
+    float wB = evalWaitingTurbulenceChannel(p, smoothDepth, edgeMask, N, q, turb, t, -chSpread, 1.00 - 0.20 * spread);
 
-    float wR = evalTopDownWaveChannel(v_uv, smoothDepth, edgeMask, N, waitSweepY, t,  chShift, 1.00 + 0.24 * spread, 0.165);
-    float wG = evalTopDownWaveChannel(v_uv, smoothDepth, edgeMask, N, waitSweepY, t,  0.0,     1.00,                 0.160);
-    float wB = evalTopDownWaveChannel(v_uv, smoothDepth, edgeMask, N, waitSweepY, t, -chShift, 1.00 - 0.22 * spread, 0.165);
-
-    // ---- UNIFIED TOP-TO-BOTTOM FINAL REVEAL WAVE (exact same look, glides top -> bottom once!) ----
+    // ---- 2. FINAL REVEAL WAVE ONLY (u_reveal >= 0.0): single smooth wave top -> bottom ----
     float isRevealing = step(-0.5, u_reveal);
     float rev = clamp(u_reveal, 0.0, 1.0);
     float prog = rev * rev * rev * (rev * (rev * 6.0 - 15.0) + 10.0);
     float revealSweepY = mix(1.28, -0.28, prog);
     float revealFade = smoothstep(0.0, 0.08, rev) * smoothstep(1.0, 0.84, rev);
 
-    // Reveal curve bends around the 3D object identically to the waiting wave
-    float revArch = 0.062 * sin(v_uv.x * 3.15 + t * 0.70)
-                  + 0.026 * cos(v_uv.x * 5.40 - t * 0.45)
+    float revArch = 0.055 * sin(v_uv.x * 3.15 + t * 0.70)
+                  + 0.032 * (turb - 0.5)
                   - smoothDepth * (u_depth_warp * 0.20)
                   + N.y * (u_depth_warp * 0.08);
-    float revealFrontY = revealSweepY + revArch;
-    float signedY = v_uv.y - revealFrontY; // >0 = above wave (new AI image), <0 = below (old image)
-
-    // Ultra-soft feathered crossfade hidden smoothly inside the width of the sweeping wave
+    float signedY = v_uv.y - (revealSweepY + revArch);
     float belowMask = 1.0 - smoothstep(-0.15, 0.15, signedY);
 
-    // Final reveal wave uses the EXACT same localized top-down channel wave function!
-    float rR = evalTopDownWaveChannel(v_uv, smoothDepth, edgeMask, N, revealSweepY, t,  chShift * 1.1, 1.00 + 0.22 * spread, 0.155) * revealFade * isRevealing;
-    float rG = evalTopDownWaveChannel(v_uv, smoothDepth, edgeMask, N, revealSweepY, t,  0.0,           1.00,                 0.150) * revealFade * isRevealing;
-    float rB = evalTopDownWaveChannel(v_uv, smoothDepth, edgeMask, N, revealSweepY, t, -chShift * 1.1, 1.00 - 0.20 * spread, 0.155) * revealFade * isRevealing;
+    float rShift = 0.055 * spread;
+    float rR = evalRevealWaveChannel(v_uv, smoothDepth, edgeMask, N, turb, revealSweepY, t,  rShift, 1.00 + 0.22 * spread, 0.145) * revealFade * isRevealing;
+    float rG = evalRevealWaveChannel(v_uv, smoothDepth, edgeMask, N, turb, revealSweepY, t,  0.0,    1.00,                 0.140) * revealFade * isRevealing;
+    float rB = evalRevealWaveChannel(v_uv, smoothDepth, edgeMask, N, turb, revealSweepY, t, -rShift, 1.00 - 0.20 * spread, 0.145) * revealFade * isRevealing;
 
-    // Below the reveal front, any waiting wave smoothly continues moving down until swept away!
-    float waitKeep = mix(fadeIn, belowMask * smoothstep(0.70, 0.0, rev), isRevealing);
-    float eR = clamp(wR * waitKeep + rR * 1.15, 0.0, 1.30);
-    float eG = clamp(wG * waitKeep + rG * 1.15, 0.0, 1.30);
-    float eB = clamp(wB * waitKeep + rB * 1.15, 0.0, 1.30);
+    // Below the descending reveal wave, waiting turbulence keeps moving organically until swept away!
+    float waitKeep = mix(fadeIn, belowMask, isRevealing);
+    float eR = clamp(wR * waitKeep + rR * 1.15, 0.0, 1.32);
+    float eG = clamp(wG * waitKeep + rG * 1.15, 0.0, 1.32);
+    float eB = clamp(wB * waitKeep + rB * 1.15, 0.0, 1.32);
     float ePeak = max(max(eR, eG), eB);
 
-    // Ultra-fine, razor-crisp micro-lens halftone dots (single clean lattice + delicate sub-pixel prism!)
+    // Ultra-fine, razor-crisp micro-lens halftone dots + delicate sub-pixel prism shift
     vec2 subPx = normalize(vec2(N.x * 0.75 + 0.25, N.y * 0.75 - 0.65)) * (0.28 * clamp(spread, 0.0, 1.5));
     float dR = microLensDot(lensPx + subPx, u_dot_scale, eR);
     float dG = microLensDot(lensPx,         u_dot_scale, eG);
     float dB = microLensDot(lensPx - subPx, u_dot_scale, eB);
 
     // Rich prismatic RGB gradient (coral-red/amber + emerald-cyan + cobalt-blue/violet)
-    // Naturally converges to silky pearl-white at the bright wave core!
     float colorSat = clamp(0.48 + 0.52 * spread, 0.0, 1.0);
-    float gradShift = 0.5 + 0.5 * sin(v_uv.x * 3.4 - t * 0.55);
-    vec3 tintR = mix(vec3(1.00, 0.96, 0.92), mix(vec3(1.00, 0.30, 0.24), vec3(1.00, 0.70, 0.20), 0.40 * gradShift), colorSat);
+    float gradShift = 0.5 + 0.5 * sin(v_uv.x * 3.4 - t * 0.55 + turb * 2.2);
+    vec3 tintR = mix(vec3(1.00, 0.96, 0.92), mix(vec3(1.00, 0.30, 0.24), vec3(1.00, 0.70, 0.20), 0.42 * gradShift), colorSat);
     vec3 tintG = mix(vec3(0.94, 1.00, 0.98), vec3(0.18, 0.95, 0.74), colorSat);
     vec3 tintB = mix(vec3(0.92, 0.95, 1.00), mix(vec3(0.30, 0.48, 1.00), vec3(0.76, 0.32, 1.00), 0.38 * (1.0 - gradShift)), colorSat);
 
@@ -263,13 +334,11 @@ void main() {
                   +  tintG * (dG * eG)
                   +  tintB * (dB * eB)) * 0.76;
 
-    // Silky luminous gradient haze strictly inside the localized wave (zero full-screen haze!)
     vec3 sheenRgb = tintR * pow(clamp(eR * 0.84, 0.0, 1.0), 1.65)
                   + tintG * pow(clamp(eG * 0.84, 0.0, 1.0), 1.65)
                   + tintB * pow(clamp(eB * 0.84, 0.0, 1.0), 1.65);
     vec3 underSheen = sheenRgb * 0.22;
 
-    // Soft rounded frame edge falloff
     vec2 edgeD = min(v_uv, 1.0 - v_uv);
     float frameSoft = smoothstep(0.0, 0.06, min(edgeD.x, edgeD.y));
     vec3 holoRgb = (dotLayer + underSheen) * (0.40 + 0.60 * frameSoft) * smoothstep(0.015, 0.14, ePeak);
