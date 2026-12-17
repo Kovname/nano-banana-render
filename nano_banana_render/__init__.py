@@ -400,10 +400,11 @@ classes = core_classes
 @persistent
 def _nanode_load_post(_dummy):
     try:
+        render_overlay.cleanup()
         render_engine.reset_runtime_state()
         video_director.reset_runtime_state()
     except Exception as e:
-        print(f"[NANO BANANA] Could not reset video runtime after file load: {e}")
+        print(f"[NANO BANANA] Could not reset runtime after file load: {e}")
 
     try:
         threading_utils.reset_main_thread_timer_state()
