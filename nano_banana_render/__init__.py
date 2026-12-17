@@ -231,18 +231,18 @@ class NanoBananaPreferences(AddonPreferences):
 
     effect_dot_scale: FloatProperty(
         name="Dot Scale",
-        description="Screen-pixel pitch of the diagonal micro-lens halftone dot matrix",
-        default=6.5,
-        min=3.0,
-        max=18.0,
-        step=25,
+        description="Screen-pixel pitch of the fine diagonal micro-lens halftone dot matrix",
+        default=4.2,
+        min=2.5,
+        max=12.0,
+        step=15,
         precision=1,
     )
 
     effect_dispersion: FloatProperty(
         name="Dispersion",
-        description="Prismatic R/G/B chromatic shift strength along surface normals",
-        default=0.55,
+        description="Prismatic R/G/B chromatic wave separation strength",
+        default=0.65,
         min=0.0,
         max=2.0,
         step=5,
