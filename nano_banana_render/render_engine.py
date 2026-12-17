@@ -724,6 +724,7 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
             if image_data and len(image_data) >= 100 and not self.test_break():
                 succeeded = True
                 render_overlay.hold_before_frame()
+                render_overlay.prepare_after_frame_bytes(image_data)
             if not is_direct_key and worker_state["new_balance"] is not None:
                 gen_id = worker_state["generation_id"]
                 new_balance = worker_state["new_balance"]
@@ -1906,16 +1907,17 @@ class NanodeOmniRenderEngine(bpy.types.RenderEngine):
 
 
 def _finalize_render_in_main_thread(image_data: bytes, prompt: str, scene, elapsed: float):
-    """Helper executed in main thread to load image datablock and swap viewer."""
+    """Helper executed in main thread to load image datablock and swap viewer with zero reveal lag."""
     import tempfile
     import os
     temp_path = None
-    
-    try:
-        _save_render_to_history(image_data, prompt, scene)
-    except Exception as e:
-        print(f"[NANO BANANA] History save error: {e}")
-        
+
+    def _deferred_save_history():
+        try:
+            _save_render_to_history(image_data, prompt, scene)
+        except Exception as exc:
+            print(f"[NANO BANANA] History save error: {exc}")
+
     try:
         with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
             f.write(image_data)
@@ -1959,13 +1961,15 @@ def _finalize_render_in_main_thread(image_data: bytes, prompt: str, scene, elaps
                         )
                         if space.type == 'IMAGE_EDITOR' and is_rr:
                             _swap_image_preserving_rect(window, area, space, ai_img)
-                area.tag_redraw()
+                            area.tag_redraw()
         render_overlay.trigger_reveal_transition(
             target_image_names={ai_img.name, "Render Result"},
             match_render_result=True,
+            on_complete=_deferred_save_history,
         )
     else:
         render_overlay.stop_overlay()
+        _deferred_save_history()
 
 
 def _save_render_to_history(image_data: bytes, user_prompt: str, scene):

@@ -3,35 +3,32 @@ Real-time 60 FPS Holographic Halftone + Chromatic Dispersion GPU Overlay
 for Nanode AI Rendering & Image Editor Editing.
 
 Optimized Architecture:
-  1. Offline / On-Demand Depth & Wide-Normal Pre-Pass (runs ONCE per image or slider change,
-     0 ms CPU per animation frame):
+  1. Offline / On-Demand Depth & Wide-Normal Pre-Pass (runs ONCE per image or slider change):
      - Uses true 3D camera Mist depth map (never raw photo luminance for volume).
      - Edge-preserving Guided/Bilateral blur (`depthBlurRadius`) + foreground contrast curve
        (`foregroundBias`) + wide-kernel 3x3 Scharr 3D normals (`offset 4..10 texels`, `normalStrength`).
      - Packs everything into ONE `RGBA16F` GPU texture (`u_volume_map`, <= 320px, linear filtering):
-         R = normal.x  (-1..+1 float)
-         G = normal.y  (-1..+1 float)
-         B = smoothDepth (0=background, 1=foreground hero object)
-         A = softEdgeMask (0..1 silhouette & 3D contour catch)
-  2. Single-Sample Real-Time Fragment Shader (60 FPS, ~0.03 ms/frame):
-     - Performs strictly ONE `texture(u_volume_map, v_uv)` lookup per pixel!
-     - Wave flows gracefully AROUND foreground objects (`outsideMask = 1 - fgCore`), deflecting
-       smoothly around silhouettes via `smoothDepth` and `N.xy`, while lingering lightly on
-       3D contours/rims (`fresnel + edgeMask`) without obscuring the object interior.
-     - Diagonal micro-lens halftone dot matrix (`dotScale`) + analytical prismatic RGB dispersion
-       along `N.xy` (`dispersion`) + highlight-safe Screen blend over `u_before` (`effectOpacity`).
-  3. Zero Per-Frame Allocations & Leak-Free VRAM Lifecycle:
-     - `GPUShader` and unit-quad `GPUBatch` are created ONCE and reused across all frames.
-     - Early exit when overlay is inactive or `effectOpacity <= 0.001` (in Final/Effect Only modes).
-     - Explicit texture/batch release on deactivation, scene load (`load_pre`), and add-on unload.
+         R = normal.x (-1..+1), G = normal.y (-1..+1), B = smoothDepth (0..1), A = softEdgeMask (0..1)
+  2. Single-Sample Real-Time Fragment Shader (60 FPS, zero CPU particle simulation):
+     - Strictly ONE `texture(u_volume_map, v_uv)` lookup per pixel.
+     - Dots materialize organically as the first wave sweeps in (never snapping into a rigid grid),
+       stay gently alive with per-cell organic shimmer while flowing AROUND 3D objects, and get
+       physically swept/carried away by the soft feathered reveal wave without ever freezing.
+     - Reveal blends `u_before` -> `u_after` (pre-decoded off the main thread!) directly on the GPU
+       across a wide silky feather with the exact same prismatic halftone palette, then hands off
+       seamlessly to Blender's native full-res image at progress == 1.0.
+  3. Zero Per-Frame Allocations & Region-Only Redraws:
+     - `GPUShader` and unit-quad `GPUBatch` cached once; only the matching `IMAGE_EDITOR` WINDOW
+       region is tagged for redraw (skipping headers, toolbars, N-panels, and 3D viewports).
 """
 
 from __future__ import annotations
 
 from array import array
+import io
 import os
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 import bpy
 import gpu
@@ -41,8 +38,8 @@ from gpu_extras.batch import batch_for_shader
 _FIELD_MAX_DIM = 320
 _BEFORE_MAX_DIM = 1280
 _FPS_INTERVAL = 1.0 / 60.0
-_REVEAL_DURATION = 0.95
-_HOLD_TIMEOUT_SECONDS = 3.5
+_REVEAL_DURATION = 1.15
+_HOLD_TIMEOUT_SECONDS = 6.0
 _IMAGE_EDITOR = "IMAGE_EDITOR"
 
 _DEFAULT_PARAMS = {
@@ -69,21 +66,25 @@ _state: dict = {
     "match_render_result": True,
     "target_image_names": set(),
     "start_time": 0.0,
-    "reveal_mode": 0,          # 0 = waiting hologram, 1 = hold before frame, 2 = top->bottom reveal
+    "reveal_mode": 0,          # 0 = waiting hologram, 1 = waiting while finalizing (keeps moving!), 2 = smooth reveal
     "hold_start_time": 0.0,
     "reveal_start_time": 0.0,
-    "reveal_armed": False,     # absorbs first-frame 4K/8K texture upload hitch before motion starts
-    "reveal_progress": 0.0,    # dt-clamped silky 0..1 progress (zero stutter/teleport)
+    "reveal_armed": False,     # absorbs first-frame texture upload before reveal starts moving
+    "reveal_progress": 0.0,    # dt-clamped silky 0..1 progress
     "last_reveal_draw_time": 0.0,
-    "raw_depth_2d": None,      # cached (h, w) float32 closeness in [0, 1] for live pre-pass rebuild
+    "on_reveal_done": None,    # deferred callback (e.g. history save) executed AFTER reveal completes
+    "raw_depth_2d": None,      # cached (h, w) float32 closeness in [0, 1]
     "cached_depth_aspect": 0.0,
     "prepass_key": None,       # (round(blur, 2), round(fg_bias, 3), round(normal_strength, 2))
     "pending_volume": None,    # (w, h, contiguous_float32_1d)
     "pending_before": None,    # (w, h, contiguous_float32_1d)
+    "pending_after": None,     # (w, h, contiguous_float32_1d) decoded on worker thread!
     "volume_texture": None,    # gpu.types.GPUTexture (RGBA16F u_volume_map)
     "before_texture": None,    # gpu.types.GPUTexture (RGBA8 u_before)
+    "after_texture": None,     # gpu.types.GPUTexture (RGBA8 u_after)
+    "has_after_texture": False,
     "shader": None,            # cached gpu.types.GPUShader
-    "quad_batch": None,        # cached unit-quad GPUBatch (zero per-frame VBO allocations!)
+    "quad_batch": None,        # cached unit-quad GPUBatch
     "draw_handler": None,
     "timer_registered": False,
 }
@@ -98,14 +99,30 @@ void main() {
 """
 
 _FRAGMENT_SOURCE = """
-// Regular diagonal micro-lens halftone dot matrix (smooth AA, zero harsh cutoff)
-float microDot(vec2 px, float pitch, float radiusNorm) {
+float cellHash21(vec2 id) {
+    id = fract(id * vec2(127.1, 311.7));
+    id += dot(id, id + 34.23);
+    return fract(id.x * id.y);
+}
+
+// Alive micro-lens halftone dot matrix:
+// Keeps lightweight O(1) cell evaluation (zero particle overhead!) while each dot stays
+// organically alive with gentle per-cell breathing & wave advection so it never looks frozen.
+float aliveMicroDot(vec2 px, float pitch, float radiusNorm, float t, vec2 advectPx) {
     const mat2 rot = mat2(0.898794, -0.438371, 0.438371, 0.898794);
-    vec2 g = (rot * px) / max(pitch, 2.0);
+    float safePitch = max(pitch, 2.5);
+    vec2 g = (rot * (px + advectPx)) / safePitch;
+    vec2 cellId = floor(g);
     vec2 cell = fract(g) - 0.5;
-    float d = length(cell);
-    float r = clamp(radiusNorm, 0.04, 0.44);
-    float aa = max(0.08, 0.65 / max(pitch, 2.0));
+
+    // Gentle per-cell orbital motion so dots never snap into a dead rigid grid
+    float h = cellHash21(cellId);
+    float ang = t * (0.95 + 0.55 * h) + h * 6.283185;
+    vec2 jitter = vec2(cos(ang), sin(ang)) * 0.11;
+
+    float d = length(cell - jitter);
+    float r = clamp(radiusNorm, 0.04, 0.42);
+    float aa = max(0.09, 0.72 / safePitch);
     return 1.0 - smoothstep(max(0.0, r - aa), r + aa, d);
 }
 
@@ -123,10 +140,9 @@ float evalWaveAroundObject(
     // Foreground core mask (1.0 inside solid foreground objects, 0.0 in surrounding air)
     float fgStart = clamp(u_foreground_bias, 0.02, 0.78);
     float fgCore = smoothstep(fgStart, min(1.0, fgStart + 0.42), smoothDepth);
-    // Air / surround field: 1.0 around objects, gracefully attenuated inside the object interior
     float aroundMask = 1.0 - fgCore * 0.90;
 
-    // Gentle low-frequency arc curvature (silky ribbon, zero sharp turbulent noise seams)
+    // Gentle low-frequency arc curvature (silky curved ribbon, zero harsh noise seams)
     float orthoCoord = dot(p - vec2(0.5), orthoDir);
     float arc = 0.16 * sin(orthoCoord * 2.10 + t * 0.40)
               + 0.06 * cos(orthoCoord * 3.25 - t * 0.26);
@@ -139,7 +155,6 @@ float evalWaveAroundObject(
                     - t * 0.36
                     + phaseOffset;
 
-    // Silky Gaussian light ribbon + subtle harmonic swell
     float bandMain = exp(-pow(sin(wavePhase * 3.14159265) * 1.38, 2.0));
     float bandSub = exp(-pow(sin((wavePhase * 0.72 + 0.34) * 3.14159265) * 1.62, 2.0)) * 0.32;
     float ribbon = clamp(bandMain + bandSub, 0.0, 1.15);
@@ -156,7 +171,6 @@ float evalWaveAroundObject(
     float fresnel = pow(clamp(1.0 - N.z, 0.0, 1.0), 1.55);
     float rimTrail = exp(-pow(sin((wavePhase - 0.10) * 3.14159265) * 1.25, 2.0));
     float silhouetteMask = clamp(edgeMask * 0.85 + fresnel * 0.75, 0.0, 1.0);
-    // Slight rim kiss on the silhouette boundary without flooding the flat interior of the object
     float boundaryWeight = 1.0 - smoothstep(0.68, 0.96, fgCore) * 0.65;
     float rimCatch = silhouetteMask * (0.30 + 0.70 * rimTrail) * boundaryWeight * 0.78;
 
@@ -183,7 +197,7 @@ void main() {
     float smoothDepth = clamp(vol.b, 0.0, 1.0);
     float edgeMask = clamp(vol.a, 0.0, 1.0);
 
-    // ---- DEBUG VIEW 1: Smoothed Depth (white = foreground object, dark = background + rim tint) ----
+    // ---- DEBUG VIEW 1: Smoothed Depth ----
     if (u_debug_view > 0.5 && u_debug_view < 1.5) {
         vec3 depthVis = vec3(smoothDepth) + vec3(0.32, 0.22, 0.04) * edgeMask;
         fragColor = vec4(clamp(depthVis, 0.0, 1.0), 1.0);
@@ -196,8 +210,7 @@ void main() {
     }
 
     float t = u_time;
-    float fadeIn = smoothstep(0.0, 0.32, t);
-    vec2 rectSafe = max(u_rect_size, vec2(1.0));
+    vec2 rectSafe = max(abs(u_rect_size), vec2(1.0));
     float aspect = rectSafe.x / rectSafe.y;
     vec2 p = vec2(v_uv.x * aspect, v_uv.y);
     vec2 px = v_uv * rectSafe;
@@ -205,27 +218,74 @@ void main() {
     vec2 lightDir = normalize(vec2(0.76, -0.65));
     vec2 orthoDir = vec2(-lightDir.y, lightDir.x);
 
-    // Chromatic dispersion direction along surface normal + subtle wave gradient
+    // Organic entrance sweep: dots materialize progressively as the first wave glides in
+    // instead of snapping into a full-screen grid on frame 0!
+    float diagCoord = dot(p, lightDir) + 0.55;
+    float enterFront = t * 1.15 - 0.10;
+    float enterSweep = smoothstep(enterFront + 0.55, enterFront - 0.25, diagCoord);
+    float fadeIn = smoothstep(0.0, 0.22, t) * enterSweep;
+
+    // Chromatic dispersion direction along surface normal + subtle wave direction
     vec2 dispVec = N.xy * 0.78 + lightDir * 0.22;
     float dispLen = length(dispVec);
     vec2 dispDir = (dispLen > 0.001) ? (dispVec / dispLen) : lightDir;
     float phaseShift = u_dispersion * 0.072;
 
-    // 3 analytically dispersed channels using the single volumeMap fetch (zero extra texture lookups!)
+    // Gentle continuous flow advection so dots drift subtly with the holographic wave
+    vec2 flowAdvectPx = -lightDir * (t * u_dot_scale * 0.55) + N.xy * (u_dot_scale * 0.65 * u_depth_warp);
+
+    // Reveal wave geometry (active when u_reveal >= 0.0)
+    float isRevealing = step(-0.5, u_reveal);
+    float rev = clamp(u_reveal, 0.0, 1.0);
+    // Silky cubic-quintic ease-in-out
+    float prog = rev * rev * rev * (rev * (rev * 6.0 - 15.0) + 10.0);
+    float baseSweepY = mix(1.26, -0.28, prog);
+    float frontCurve = 0.055 * sin(v_uv.x * 3.2 - t * 1.15)
+                     - 0.038 * smoothDepth
+                     + 0.020 * N.y;
+    float waveFrontY = baseSweepY + frontCurve;
+    float signedY = v_uv.y - waveFrontY;
+
+    // Wide, ultra-soft feathered transition (0.32 height — zero harsh cut line!)
+    float belowMask = 1.0 - smoothstep(-0.16, 0.16, signedY);
+    float waveIO = smoothstep(0.0, 0.10, rev) * smoothstep(1.0, 0.80, rev);
+
+    // As the reveal wave sweeps down, it physically pushes & carries the live dots downward/outward!
+    float sweepPush = exp(-pow(signedY * 4.5, 2.0)) * waveIO * isRevealing;
+    vec2 revealAdvectPx = vec2(sin(v_uv.x * 5.2 + t * 1.8) * 0.9, -2.4) * (sweepPush * u_dot_scale * 2.2);
+    vec2 totalAdvectPx = flowAdvectPx + revealAdvectPx;
+
+    // 3 analytically dispersed waiting channels (single volumeMap fetch!)
     float iR = evalWaveAroundObject(p, smoothDepth, edgeMask, N, lightDir, orthoDir, t,  phaseShift);
     float iG = evalWaveAroundObject(p, smoothDepth, edgeMask, N, lightDir, orthoDir, t,  0.0);
     float iB = evalWaveAroundObject(p, smoothDepth, edgeMask, N, lightDir, orthoDir, t, -phaseShift);
-    float iAvg = (iR + iG + iB) * 0.333333;
 
-    // Micro-lens halftone dot matrix with subtle prismatic sub-pixel RGB shift
+    // During reveal: the live waiting dots BELOW the wave keep moving normally until swept away,
+    // while the sweeping wave crest blends seamlessly in the EXACT SAME palette & dot lattice!
+    float cShift = u_dispersion * 0.020;
+    float crestR = (exp(-pow((signedY - cShift) * 6.8, 2.0)) * 0.95
+                  + exp(-pow(max(signedY - cShift, 0.0) * 4.2, 2.0)) * 0.42) * waveIO * isRevealing;
+    float crestG = (exp(-pow( signedY           * 6.8, 2.0)) * 0.95
+                  + exp(-pow(max(signedY,          0.0) * 4.2, 2.0)) * 0.42) * waveIO * isRevealing;
+    float crestB = (exp(-pow((signedY + cShift) * 6.8, 2.0)) * 0.95
+                  + exp(-pow(max(signedY + cShift, 0.0) * 4.2, 2.0)) * 0.42) * waveIO * isRevealing;
+
+    // Combine waiting field (kept alive below wave, dissolved smoothly behind it) + reveal wave crest
+    float waitWeight = mix(fadeIn, belowMask, isRevealing);
+    float eR = clamp(iR * waitWeight + crestR, 0.0, 1.30);
+    float eG = clamp(iG * waitWeight + crestG, 0.0, 1.30);
+    float eB = clamp(iB * waitWeight + crestB, 0.0, 1.30);
+    float eAvg = (eR + eG + eB) * 0.333333;
+
+    // Unified alive micro-lens halftone dots (identical colors & spacing across wait + reveal!)
     vec2 dotShiftPx = dispDir * (u_dot_scale * 0.22 * clamp(u_dispersion, 0.0, 1.6));
-    float rR = mix(0.06, 0.36, smoothstep(0.03, 0.95, iR));
-    float rG = mix(0.06, 0.36, smoothstep(0.03, 0.95, iG));
-    float rB = mix(0.06, 0.36, smoothstep(0.03, 0.95, iB));
+    float rR = mix(0.05, 0.36, smoothstep(0.03, 0.95, eR));
+    float rG = mix(0.05, 0.36, smoothstep(0.03, 0.95, eG));
+    float rB = mix(0.05, 0.36, smoothstep(0.03, 0.95, eB));
 
-    float dR = microDot(px + dotShiftPx, u_dot_scale, rR);
-    float dG = microDot(px,              u_dot_scale, rG);
-    float dB = microDot(px - dotShiftPx, u_dot_scale, rB);
+    float dR = aliveMicroDot(px + dotShiftPx, u_dot_scale, rR, t, totalAdvectPx);
+    float dG = aliveMicroDot(px,              u_dot_scale, rG, t, totalAdvectPx);
+    float dB = aliveMicroDot(px - dotShiftPx, u_dot_scale, rB, t, totalAdvectPx);
 
     float slope = clamp(1.0 - N.z, 0.0, 1.0);
     float dispTint = clamp(u_dispersion * (0.45 + 0.55 * max(slope, edgeMask)), 0.0, 1.2);
@@ -233,78 +293,47 @@ void main() {
     vec3 tintG = mix(vec3(0.96, 1.00, 0.98), vec3(0.45, 0.96, 0.92), 0.42 * dispTint);
     vec3 tintB = mix(vec3(0.95, 0.97, 1.00), vec3(0.76, 0.46, 1.00), 0.48 * dispTint);
 
-    float maskR = smoothstep(0.025, 0.22, iR);
-    float maskG = smoothstep(0.025, 0.22, iG);
-    float maskB = smoothstep(0.025, 0.22, iB);
-
-    vec3 dotLayer = (tintR * (dR * iR * maskR)
-                  +  tintG * (dG * iG * maskG)
-                  +  tintB * (dB * iB * maskB)) * 0.62;
-
-    vec3 sheenColor = vec3(iR, iG, iB) * mix(vec3(0.86, 0.89, 0.96), vec3(0.96, 0.88, 0.92), 0.35 * slope);
-    vec3 underSheen = pow(clamp(sheenColor * 0.82, 0.0, 1.0), vec3(1.55)) * 0.28;
+    vec3 dotLayer = (tintR * (dR * eR * smoothstep(0.025, 0.22, eR))
+                  +  tintG * (dG * eG * smoothstep(0.025, 0.22, eG))
+                  +  tintB * (dB * eB * smoothstep(0.025, 0.22, eB))) * 0.62;
+    vec3 sheenColor = vec3(eR, eG, eB) * mix(vec3(0.86, 0.89, 0.96), vec3(0.96, 0.88, 0.92), 0.35 * slope);
+    vec3 underSheen = pow(clamp(sheenColor * 0.80, 0.0, 1.0), vec3(1.55)) * 0.26;
 
     vec2 edgeD = min(v_uv, 1.0 - v_uv);
     float frameSoft = smoothstep(0.0, 0.065, min(edgeD.x, edgeD.y));
-    vec3 holoRgb = (dotLayer + underSheen) * (0.35 + 0.65 * frameSoft) * smoothstep(0.015, 0.16, iAvg);
+    vec3 holoRgb = (dotLayer + underSheen) * (0.35 + 0.65 * frameSoft) * smoothstep(0.015, 0.16, eAvg);
 
     // ---- DEBUG VIEW 3: Effect Only ----
     if (u_debug_view >= 2.5) {
-        fragColor = vec4(clamp(holoRgb * u_effect_opacity * fadeIn * 1.15, 0.0, 1.0), 1.0);
+        fragColor = vec4(clamp(holoRgb * u_effect_opacity * 1.15, 0.0, 1.0), 1.0);
         return;
     }
 
     vec4 beforeSample = texture(u_before, v_uv);
     vec3 beforeBase = mix(vec3(0.06), beforeSample.rgb, beforeSample.a);
-    vec3 finalWaiting = blendScreenHighlightSafe(beforeBase, holoRgb, u_effect_opacity * fadeIn);
 
     // ---- NORMAL WAITING MODE (u_reveal < 0.0) ----
     if (u_reveal < -0.5) {
-        fragColor = vec4(finalWaiting, 1.0);
+        vec3 waitingRgb = blendScreenHighlightSafe(beforeBase, holoRgb, u_effect_opacity);
+        fragColor = vec4(waitingRgb, 1.0);
         return;
     }
 
-    // ---- SMOOTH TOP-TO-BOTTOM HOLOGRAPHIC REVEAL WAVE (u_reveal in [0.0, 1.0]) ----
-    // Uses the EXACT same pearl-silver + prismatic cyan/magenta/gold halftone palette (zero color jump!)
-    float rev = clamp(u_reveal, 0.0, 1.0);
-    float prog = rev * rev * (3.0 - 2.0 * rev);
-    float baseSweepY = mix(1.14, -0.16, prog);
+    // ---- ZERO-LAG GPU REVEAL BLEND (u_before -> u_after directly in ONE opaque pass!) ----
+    if (u_has_after > 0.5) {
+        vec4 afterSample = texture(u_after, v_uv);
+        vec3 afterBase = mix(vec3(0.06), afterSample.rgb, afterSample.a);
+        // Ultra-smooth feathered crossfade guided by the sweeping holographic wave
+        vec3 baseMix = mix(afterBase, beforeBase, belowMask);
+        vec3 finalReveal = blendScreenHighlightSafe(baseMix, holoRgb, u_effect_opacity);
+        fragColor = vec4(finalReveal, 1.0);
+        return;
+    }
 
-    float frontCurve = 0.042 * sin(v_uv.x * 3.6 - t * 1.35)
-                     - 0.028 * smoothDepth
-                     + 0.016 * N.y;
-    float waveFrontY = baseSweepY + frontCurve;
-    float signedY = v_uv.y - waveFrontY;
-
-    float belowMask = 1.0 - smoothstep(-0.055, 0.062, signedY);
-
-    // Same 3-channel prismatic dispersion along the reveal wave front (seamless match to waiting effect!)
-    float waveIO = smoothstep(0.0, 0.09, rev) * smoothstep(1.0, 0.84, rev);
-    float cShift = u_dispersion * 0.014;
-    float cR = (exp(-pow((signedY - cShift) * 11.5, 2.0)) * 1.05
-              + exp(-pow(max(signedY - cShift, 0.0) * 6.2, 2.0)) * 0.45) * waveIO;
-    float cG = (exp(-pow( signedY           * 11.5, 2.0)) * 1.05
-              + exp(-pow(max(signedY,          0.0) * 6.2, 2.0)) * 0.45) * waveIO;
-    float cB = (exp(-pow((signedY + cShift) * 11.5, 2.0)) * 1.05
-              + exp(-pow(max(signedY + cShift, 0.0) * 6.2, 2.0)) * 0.45) * waveIO;
-
-    float crR = mix(0.06, 0.36, smoothstep(0.03, 0.95, cR));
-    float crG = mix(0.06, 0.36, smoothstep(0.03, 0.95, cG));
-    float crB = mix(0.06, 0.36, smoothstep(0.03, 0.95, cB));
-
-    float cdR = microDot(px + dotShiftPx, u_dot_scale, crR);
-    float cdG = microDot(px,              u_dot_scale, crG);
-    float cdB = microDot(px - dotShiftPx, u_dot_scale, crB);
-
-    vec3 crestDots = (tintR * (cdR * cR * smoothstep(0.025, 0.20, cR))
-                   +  tintG * (cdG * cG * smoothstep(0.025, 0.20, cG))
-                   +  tintB * (cdB * cB * smoothstep(0.025, 0.20, cB))) * 0.62;
-    vec3 crestSheen = pow(clamp(vec3(cR, cG, cB) * 0.78, 0.0, 1.0), vec3(1.55)) * 0.26;
-    vec3 sweepGlow = (crestDots + crestSheen) * (0.35 + 0.65 * frameSoft) * u_effect_opacity;
-
-    vec3 outRgb = finalWaiting * belowMask + sweepGlow;
-    float outAlpha = clamp(belowMask, 0.0, 1.0);
-    fragColor = vec4(clamp(outRgb, 0.0, 1.0), outAlpha);
+    // Fallback (if u_after was unavailable): soft premultiplied alpha reveal over Blender's image
+    vec3 waitPart = blendScreenHighlightSafe(beforeBase, holoRgb, u_effect_opacity);
+    vec3 outRgb = waitPart * belowMask + holoRgb * (1.0 - belowMask) * u_effect_opacity;
+    fragColor = vec4(clamp(outRgb, 0.0, 1.0), clamp(belowMask, 0.0, 1.0));
 }
 """
 
@@ -340,10 +369,7 @@ def _smooth_blur(arr, radius: int, passes: int = 1):
 
 
 def _guided_bilateral_blur(depth_2d, radius: int, eps: float = 0.020):
-    """
-    Fast O(N) edge-preserving Guided Filter on the depth map (pure NumPy).
-    Smooths micro-noise & stair-stepping while preserving major 3D object silhouettes.
-    """
+    """Fast O(N) edge-preserving Guided Filter on the depth map (pure NumPy)."""
     import numpy as np
 
     if radius <= 0:
@@ -396,11 +422,7 @@ def _smoothstep_np(edge0: float, edge1: float, x):
 
 
 def _compute_wide_scharr_normals(smooth_depth, step_px: int, normal_strength: float):
-    """
-    Pre-bake ultra-smooth 3D surface normals via wide-kernel 3x3 Scharr operator
-    (offset 4..10 texels) so the 60 FPS shader needs ZERO multi-tap normal fetches!
-    Returns (nx, ny, grad_mag) where nx, ny are normalized components in [-1, 1].
-    """
+    """Pre-bake ultra-smooth 3D surface normals via wide-kernel 3x3 Scharr operator (offset 4..10)."""
     import numpy as np
 
     s = max(4, min(10, int(step_px)))
@@ -427,6 +449,31 @@ def _compute_wide_scharr_normals(smooth_depth, step_px: int, normal_strength: fl
     ny = (vy * inv_len).astype(np.float32)
     grad_mag = np.sqrt(gx * gx + gy * gy).astype(np.float32)
     return nx, ny, grad_mag
+
+
+def _decode_image_bytes_worker_safe(image_bytes: bytes, max_dim: int = _BEFORE_MAX_DIM):
+    """Decode PNG/JPEG bytes to (w, h, flat_f32_rgba) safely on a background worker thread."""
+    try:
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(io.BytesIO(image_bytes)) as raw:
+            im = raw.convert("RGBA")
+            im.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+            arr = np.asarray(im, dtype=np.float32)[::-1].copy() / 255.0
+        h, w, _ = arr.shape
+        return w, h, np.ascontiguousarray(np.clip(arr, 0.0, 1.0).ravel(), dtype=np.float32)
+    except Exception:
+        return None
+
+
+def prepare_after_frame_bytes(image_bytes: bytes) -> None:
+    """Call on a background worker thread right when AI bytes arrive (0 ms decode on main thread!)."""
+    if not _state["active"] or not image_bytes:
+        return
+    decoded = _decode_image_bytes_worker_safe(image_bytes, max_dim=_BEFORE_MAX_DIM)
+    if decoded is not None:
+        _state["pending_after"] = decoded
 
 
 def _load_rgba_array_blender_main_thread(image_path: str, max_dim: int = _FIELD_MAX_DIM):
@@ -514,10 +561,7 @@ def _extract_raw_closeness_from_depth_rgba(depth_rgba):
 
 
 def _extract_fallback_structural_depth(rgba_field):
-    """
-    When editing an external image in Image Editor with no 3D depth map available,
-    build a clean, ultra-smooth silhouette/dome depth proxy (NEVER raw noisy photo luminance!).
-    """
+    """Clean silhouette/dome depth proxy when editing an external photo with no 3D depth available."""
     import numpy as np
 
     h, w, _ = rgba_field.shape
@@ -548,32 +592,21 @@ def _extract_fallback_structural_depth(rgba_field):
 
 
 def _bake_volume_map(raw_closeness, blur_radius: float, fg_bias: float, normal_strength: float):
-    """
-    Pre-bake ONE packed RGBA16F `volumeMap` texture strictly once per image / slider change:
-      R = normal.x (-1..1, wide-kernel 3x3 Scharr at 4..10 texel step)
-      G = normal.y (-1..1, wide-kernel 3x3 Scharr at 4..10 texel step)
-      B = smoothDepth (0..1, edge-preserving Guided blur + foregroundBias smoothstep)
-      A = softEdgeMask (0..1, soft silhouette & depth contour catch)
-    """
+    """Pre-bake ONE packed RGBA16F `volumeMap` texture strictly once per image / slider change."""
     import numpy as np
 
     h, w = raw_closeness.shape
     scale_factor = float(min(h, w)) / 256.0
     r_px = max(0, int(round(float(blur_radius) * scale_factor)))
 
-    # 1. Edge-preserving Guided/Bilateral depth blur
     smooth_raw = _guided_bilateral_blur(raw_closeness, radius=r_px, eps=0.022)
-
-    # 2. Soft contrast remap by foregroundBias
     lo = float(max(0.0, min(0.82, fg_bias)))
     hi = float(min(1.0, max(lo + 0.18, 0.96)))
     smooth_depth = _smoothstep_np(lo * 0.65, hi, smooth_raw)
 
-    # 3. Wide-kernel 3x3 Scharr normals (offset 4..10 texels)
     step_px = max(4, min(10, int(round(4.0 + float(blur_radius) * 0.42))))
     nx, ny, grad_mag = _compute_wide_scharr_normals(smooth_depth, step_px=step_px, normal_strength=normal_strength)
 
-    # 4. Soft silhouette / contour edge mask
     grad_hi = max(0.08, float(np.percentile(grad_mag, 96)))
     edge_mask = np.clip(grad_mag / grad_hi, 0.0, 1.0).astype(np.float32)
     edge_mask = _smooth_blur(edge_mask, radius=max(1, r_px // 2), passes=2)
@@ -620,6 +653,7 @@ def _ensure_shader_and_batch():
         info.push_constant("VEC2", "u_rect_size")
         info.push_constant("FLOAT", "u_time")
         info.push_constant("FLOAT", "u_reveal")
+        info.push_constant("FLOAT", "u_has_after")
         info.push_constant("FLOAT", "u_debug_view")
         info.push_constant("FLOAT", "u_depth_warp")
         info.push_constant("FLOAT", "u_foreground_bias")
@@ -628,6 +662,7 @@ def _ensure_shader_and_batch():
         info.push_constant("FLOAT", "u_effect_opacity")
         info.sampler(0, "FLOAT_2D", "u_volume_map")
         info.sampler(1, "FLOAT_2D", "u_before")
+        info.sampler(2, "FLOAT_2D", "u_after")
         info.fragment_out(0, "VEC4", "fragColor")
         info.vertex_source(_VERTEX_SOURCE)
         info.fragment_source(_FRAGMENT_SOURCE)
@@ -649,12 +684,14 @@ def _release_textures() -> None:
     """Explicitly drop references to GPU textures so VRAM is reclaimed immediately."""
     _state["volume_texture"] = None
     _state["before_texture"] = None
+    _state["after_texture"] = None
+    _state["has_after_texture"] = False
     _state["pending_volume"] = None
     _state["pending_before"] = None
+    _state["pending_after"] = None
 
 
 def _maybe_rebake_volume_map(params: dict) -> None:
-    """Re-bake RGBA16F volumeMap ONLY when blur, foregroundBias, or normalStrength actually changed."""
     raw = _state["raw_depth_2d"]
     if raw is None:
         return
@@ -681,7 +718,7 @@ def _ensure_textures(params: dict):
     if pending_v is not None:
         w, h, flat_arr = pending_v
         _state["pending_volume"] = None
-        _state["volume_texture"] = None  # release previous VRAM before allocating new
+        _state["volume_texture"] = None
         try:
             buf = gpu.types.Buffer("FLOAT", w * h * 4, flat_arr)
             _state["volume_texture"] = gpu.types.GPUTexture((w, h), format="RGBA16F", data=buf)
@@ -702,7 +739,22 @@ def _ensure_textures(params: dict):
             print(f"[NANO BANANA] Before texture upload skipped: {exc}")
             _state["before_texture"] = None
 
-    return _state["volume_texture"], _state["before_texture"]
+    pending_a = _state["pending_after"]
+    if pending_a is not None:
+        aw, ah, flat_a = pending_a
+        _state["pending_after"] = None
+        _state["after_texture"] = None
+        _state["has_after_texture"] = False
+        try:
+            buf_a = gpu.types.Buffer("FLOAT", aw * ah * 4, flat_a)
+            _state["after_texture"] = gpu.types.GPUTexture((aw, ah), format="RGBA8", data=buf_a)
+            _state["has_after_texture"] = True
+        except Exception as exc:
+            print(f"[NANO BANANA] After texture upload skipped: {exc}")
+            _state["after_texture"] = None
+            _state["has_after_texture"] = False
+
+    return _state["volume_texture"], _state["before_texture"], _state["after_texture"]
 
 
 def _matches_target_image(img) -> bool:
@@ -715,12 +767,13 @@ def _matches_target_image(img) -> bool:
 
 
 def _get_reveal_uniform() -> float:
-    """Return smooth 0..1 reveal progress; first draw call disarms the 1-frame upload warm-up."""
+    """
+    Keep waiting animation smoothly moving during mode 0 AND mode 1 (hold while finalizing).
+    Only switch to >= 0.0 when mode == 2 (after 1-frame warm-up absorbs texture upload).
+    """
     mode = _state["reveal_mode"]
-    if mode == 0:
+    if mode != 2:
         return -1.0
-    if mode == 1:
-        return 0.0
     if _state["reveal_armed"]:
         _state["reveal_armed"] = False
         _state["last_reveal_draw_time"] = time.perf_counter()
@@ -730,12 +783,11 @@ def _get_reveal_uniform() -> float:
 
 
 def _draw_callback():
-    # Fast early exits before touching GPU state
     if not _state["active"]:
         return
 
     params = _read_shader_params()
-    if params["debug_view"] in (0, 3) and params["effect_opacity"] <= 0.001 and _state["reveal_mode"] == 0:
+    if params["debug_view"] in (0, 3) and params["effect_opacity"] <= 0.001 and _state["reveal_mode"] != 2:
         return
 
     context = bpy.context
@@ -760,7 +812,7 @@ def _draw_callback():
         return
 
     try:
-        vol_tex, before_tex = _ensure_textures(params)
+        vol_tex, before_tex, after_tex = _ensure_textures(params)
         if vol_tex is None or before_tex is None:
             return
         shader, quad_batch = _ensure_shader_and_batch()
@@ -774,14 +826,16 @@ def _draw_callback():
 
         mvp = gpu.matrix.get_projection_matrix() @ gpu.matrix.get_model_view_matrix()
         reveal_val = _get_reveal_uniform()
+        has_after = bool(_state["has_after_texture"] and after_tex is not None)
 
-        gpu.state.blend_set("ALPHA_PREMULT")
+        gpu.state.blend_set("NONE" if (reveal_val < -0.5 or has_after) else "ALPHA_PREMULT")
         shader.bind()
         shader.uniform_float("u_mvp", mvp)
         shader.uniform_float("u_rect_origin", (float(x0), float(y0)))
         shader.uniform_float("u_rect_size", (rect_w, rect_h))
         shader.uniform_float("u_time", float(time.perf_counter() - _state["start_time"]))
         shader.uniform_float("u_reveal", reveal_val)
+        shader.uniform_float("u_has_after", 1.0 if has_after else 0.0)
         shader.uniform_float("u_debug_view", float(params["debug_view"]))
         shader.uniform_float("u_depth_warp", float(params["depth_warp"]))
         shader.uniform_float("u_foreground_bias", float(params["foreground_bias"]))
@@ -790,6 +844,7 @@ def _draw_callback():
         shader.uniform_float("u_effect_opacity", float(params["effect_opacity"]))
         shader.uniform_sampler("u_volume_map", vol_tex)
         shader.uniform_sampler("u_before", before_tex)
+        shader.uniform_sampler("u_after", after_tex if has_after else before_tex)
         quad_batch.draw(shader)
         gpu.state.blend_set("NONE")
     except Exception as exc:
@@ -797,18 +852,28 @@ def _draw_callback():
 
 
 def _tag_image_editors_redraw():
+    """Tag ONLY the WINDOW region of matching IMAGE_EDITOR areas (skips headers, N-panels & 3D viewports)."""
     try:
         wm = bpy.context.window_manager
-        if wm:
-            for win in wm.windows:
-                for area in win.screen.areas:
-                    if area.type == _IMAGE_EDITOR:
-                        area.tag_redraw()
+        if not wm:
+            return
+        for win in wm.windows:
+            for area in win.screen.areas:
+                if area.type != _IMAGE_EDITOR:
+                    continue
+                space = next((s for s in area.spaces if s.type == _IMAGE_EDITOR), None)
+                if space is None or not _matches_target_image(getattr(space, "image", None)):
+                    continue
+                for region in area.regions:
+                    if region.type == "WINDOW":
+                        region.tag_redraw()
     except Exception:
         pass
 
 
 def _deactivate_now_main_thread():
+    cb = _state.get("on_reveal_done")
+    _state["on_reveal_done"] = None
     _state["active"] = False
     _state["reveal_mode"] = 0
     _release_textures()
@@ -819,7 +884,21 @@ def _deactivate_now_main_thread():
         except Exception:
             pass
         _state["draw_handler"] = None
-    _tag_image_editors_redraw()
+    # Force a clean final redraw of all Image Editors so the native full-res image shows crisply
+    try:
+        wm = bpy.context.window_manager
+        if wm:
+            for win in wm.windows:
+                for area in win.screen.areas:
+                    if area.type == _IMAGE_EDITOR:
+                        area.tag_redraw()
+    except Exception:
+        pass
+    if callable(cb):
+        try:
+            cb()
+        except Exception as exc:
+            print(f"[NANO BANANA] Deferred post-reveal callback error: {exc}")
 
 
 def _redraw_timer():
@@ -857,6 +936,7 @@ def _activate_on_main_thread(
     match_render_result: bool = True,
 ) -> None:
     _release_textures()
+    _state["on_reveal_done"] = None
     _state["raw_depth_2d"] = raw_depth_2d
     _state["prepass_key"] = prepass_key
     _state["pending_volume"] = volume_payload
@@ -896,10 +976,7 @@ def start_overlay_main_thread(
     match_render_result: bool = True,
     depth_image_path: Optional[str] = None,
 ) -> None:
-    """
-    Call on Blender's main thread when starting F12 render or Image Editor AI edit.
-    Pre-bakes the RGBA16F volumeMap once so the 60 FPS draw handler does strictly 1 sample/px.
-    """
+    """Call on Blender's main thread when starting F12 render or Image Editor AI edit."""
     if not is_animation_enabled():
         return
     if not image_path or not os.path.isfile(image_path):
@@ -960,7 +1037,7 @@ def start_overlay_main_thread(
 
 
 def hold_before_frame() -> None:
-    """Seamlessly pin the before-image + hologram on top while swapping the underlying image datablock."""
+    """Keep the holographic wave smoothly moving while finalizing image swap (never freezes!)."""
     if not _state["active"]:
         return
     _state["hold_start_time"] = time.perf_counter()
@@ -970,17 +1047,23 @@ def hold_before_frame() -> None:
 def trigger_reveal_transition(
     target_image_names: Optional[set[str]] = None,
     match_render_result: bool = False,
+    on_complete: Optional[Callable[[], None]] = None,
 ) -> None:
-    """Launch the smooth top-to-bottom holographic halftone reveal wave over the new AI image."""
+    """Launch the smooth top-to-bottom holographic reveal wave (zero main-thread stalls)."""
     if not _state["active"]:
+        if callable(on_complete):
+            on_complete()
         return
 
     def _begin_reveal():
         if not _state["active"]:
+            if callable(on_complete):
+                on_complete()
             return
         if target_image_names:
             _state["target_image_names"] = set(target_image_names)
         _state["match_render_result"] = bool(match_render_result)
+        _state["on_reveal_done"] = on_complete
         _state["reveal_start_time"] = time.perf_counter()
         _state["reveal_armed"] = True
         _state["reveal_progress"] = 0.0
@@ -1005,8 +1088,10 @@ def stop_overlay() -> None:
     """Immediately deactivate GPU overlay and release textures (safe from any thread)."""
     _state["active"] = False
     _state["reveal_mode"] = 0
+    _state["on_reveal_done"] = None
     _state["pending_volume"] = None
     _state["pending_before"] = None
+    _state["pending_after"] = None
 
     try:
         import threading

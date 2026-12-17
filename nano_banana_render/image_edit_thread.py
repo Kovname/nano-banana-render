@@ -212,6 +212,7 @@ class ImageEditThread(threading.Thread):
             self.result_image_data = image_data
             from . import render_overlay
             render_overlay.hold_before_frame()
+            render_overlay.prepare_after_frame_bytes(image_data)
             
             def update_scene_props():
                 if hasattr(bpy.context.scene, 'gemini_render'):
@@ -221,13 +222,10 @@ class ImageEditThread(threading.Thread):
                     props.last_generation_rated = False
             self._execute_in_main_thread(update_scene_props)
             
-            # Load result into Blender (must be done in main thread)
+            # Load result into Blender (history save deferred until reveal animation completes!)
             self._update_status("Loading result...")
             self._load_result_in_main_thread()
-            
-            # Add to history
-            self._add_to_history()
-            
+
             self._update_status("Edit complete!")
             print("[NANO BANANA] Edit thread finished successfully")
             
@@ -323,15 +321,15 @@ class ImageEditThread(threading.Thread):
                 else:
                     print("[NANO BANANA] Image Editor swapped seamlessly preserving frame rect")
 
-                # Trigger smooth top-to-bottom turbulent aurora reveal wave over the new image
+                # Store for deferred history save right after reveal completes (zero stutter!)
+                self.result_path_for_history = result_path
+                self.result_image_name_for_history = new_image_name
+
                 render_overlay.trigger_reveal_transition(
                     target_image_names={new_image.name},
                     match_render_result=False,
+                    on_complete=self._add_to_history,
                 )
-                
-                # Store for history
-                self.result_path_for_history = result_path
-                self.result_image_name_for_history = new_image_name
                 
             except Exception as e:
                 from . import render_overlay
