@@ -126,55 +126,60 @@ float aliveMicroDot(vec2 px, float pitch, float radiusNorm, float t, vec2 advect
     return 1.0 - smoothstep(max(0.0, r - aa), r + aa, d);
 }
 
-// Analytical wave intensity using the single pre-baked volumeMap sample (zero extra texture fetches!)
-float evalWaveAroundObject(
+// Analytical wave intensity with per-channel direction, speed, arc & depth-warp variation
+// so R, G, B waves drift apart and overlap organically into vivid prismatic gradients!
+float evalWaveChannel(
     vec2 p,
     float smoothDepth,
     float edgeMask,
     vec3 N,
     vec2 lightDir,
-    vec2 orthoDir,
     float t,
+    float speedMul,
+    float freqMul,
+    float warpMul,
     float phaseOffset
 ) {
+    vec2 orthoDir = vec2(-lightDir.y, lightDir.x);
+
     // Foreground core mask (1.0 inside solid foreground objects, 0.0 in surrounding air)
     float fgStart = clamp(u_foreground_bias, 0.02, 0.78);
     float fgCore = smoothstep(fgStart, min(1.0, fgStart + 0.42), smoothDepth);
-    float aroundMask = 1.0 - fgCore * 0.90;
+    float aroundMask = 1.0 - fgCore * 0.88;
 
-    // Gentle low-frequency arc curvature (silky curved ribbon, zero harsh noise seams)
+    // Silky curved arc with subtle per-channel undulation (zero harsh noise seams)
     float orthoCoord = dot(p - vec2(0.5), orthoDir);
-    float arc = 0.16 * sin(orthoCoord * 2.10 + t * 0.40)
-              + 0.06 * cos(orthoCoord * 3.25 - t * 0.26);
+    float arc = 0.19 * sin(orthoCoord * (2.05 * freqMul) + t * (0.42 * speedMul) + phaseOffset * 2.2)
+              + 0.07 * cos(orthoCoord * (3.15 * freqMul) - t * (0.28 * speedMul) - phaseOffset * 1.7);
 
-    // Wave phase bends smoothly around 3D objects using smoothDepth and surface normal N.xy
-    float normalWarp = u_depth_warp * 0.60;
-    float wavePhase = dot(p, lightDir) + arc
-                    + smoothDepth * u_depth_warp
-                    + dot(N.xy, lightDir) * normalWarp
-                    - t * 0.36
+    // Per-channel depth & normal phase bending -> optical prismatic separation around 3D objects!
+    float chWarp = u_depth_warp * warpMul;
+    float wavePhase = dot(p, lightDir) * freqMul + arc
+                    + smoothDepth * chWarp
+                    + dot(N.xy, lightDir) * (chWarp * 0.62)
+                    - t * (0.37 * speedMul)
                     + phaseOffset;
 
-    float bandMain = exp(-pow(sin(wavePhase * 3.14159265) * 1.38, 2.0));
-    float bandSub = exp(-pow(sin((wavePhase * 0.72 + 0.34) * 3.14159265) * 1.62, 2.0)) * 0.32;
-    float ribbon = clamp(bandMain + bandSub, 0.0, 1.15);
+    float bandMain = exp(-pow(sin(wavePhase * 3.14159265) * 1.32, 2.0));
+    float bandSub = exp(-pow(sin((wavePhase * 0.68 + 0.36) * 3.14159265) * 1.55, 2.0)) * 0.38;
+    float ribbon = clamp(bandMain + bandSub, 0.0, 1.18);
 
     // Layer A: Broad soft specular / luminous flow rolling smoothly around the 3D volume
-    float sweepAng = sin(wavePhase * 3.14159265) * 0.72;
+    float sweepAng = sin(wavePhase * 3.14159265) * 0.75;
     vec3 L = normalize(vec3(lightDir * (0.60 + 0.24 * sweepAng) + orthoDir * 0.18, 0.80));
     vec3 H = normalize(L + vec3(0.0, 0.0, 1.0));
     float ndh = max(dot(N, H), 0.0);
-    float broadSpec = pow(ndh, 6.0) * 0.68 + pow(ndh, 15.0) * 0.34;
-    float surroundFlow = ribbon * (0.62 + 0.48 * broadSpec) * aroundMask;
+    float broadSpec = pow(ndh, 5.5) * 0.68 + pow(ndh, 14.0) * 0.36;
+    float surroundFlow = ribbon * (0.64 + 0.46 * broadSpec) * aroundMask;
 
     // Layer B: Soft Fresnel + silhouette edge catch lingering gently along object contours
-    float fresnel = pow(clamp(1.0 - N.z, 0.0, 1.0), 1.55);
-    float rimTrail = exp(-pow(sin((wavePhase - 0.10) * 3.14159265) * 1.25, 2.0));
-    float silhouetteMask = clamp(edgeMask * 0.85 + fresnel * 0.75, 0.0, 1.0);
+    float fresnel = pow(clamp(1.0 - N.z, 0.0, 1.0), 1.50);
+    float rimTrail = exp(-pow(sin((wavePhase - 0.11) * 3.14159265) * 1.22, 2.0));
+    float silhouetteMask = clamp(edgeMask * 0.85 + fresnel * 0.78, 0.0, 1.0);
     float boundaryWeight = 1.0 - smoothstep(0.68, 0.96, fgCore) * 0.65;
-    float rimCatch = silhouetteMask * (0.30 + 0.70 * rimTrail) * boundaryWeight * 0.78;
+    float rimCatch = silhouetteMask * (0.30 + 0.70 * rimTrail) * boundaryWeight * 0.82;
 
-    return clamp(surroundFlow + rimCatch, 0.0, 1.25);
+    return clamp(surroundFlow + rimCatch, 0.0, 1.28);
 }
 
 // Highlight-safe Screen / Soft Additive blend over the original photo (preserves white highlights)
@@ -216,7 +221,6 @@ void main() {
     vec2 px = v_uv * rectSafe;
 
     vec2 lightDir = normalize(vec2(0.76, -0.65));
-    vec2 orthoDir = vec2(-lightDir.y, lightDir.x);
 
     // Organic entrance sweep: dots materialize progressively as the first wave glides in
     // instead of snapping into a full-screen grid on frame 0!
@@ -225,11 +229,21 @@ void main() {
     float enterSweep = smoothstep(enterFront + 0.55, enterFront - 0.25, diagCoord);
     float fadeIn = smoothstep(0.0, 0.22, t) * enterSweep;
 
-    // Chromatic dispersion direction along surface normal + subtle wave direction
+    // Chromatic dispersion spread controlled by u_dispersion:
+    // Each R / G / B channel gets a slightly rotated direction, frequency, speed & depth-warp
+    // so red/gold, emerald/cyan, and cobalt/violet waves weave, separate, and overlap into pearl-white cores!
+    float spread = clamp(u_dispersion, 0.0, 2.0);
+    float angSpread = 0.20 * spread;
+    float ca = cos(angSpread);
+    float sa = sin(angSpread);
+    vec2 lightDirR = vec2(lightDir.x * ca - lightDir.y * sa, lightDir.x * sa + lightDir.y * ca);
+    vec2 lightDirG = lightDir;
+    vec2 lightDirB = vec2(lightDir.x * ca + lightDir.y * sa, -lightDir.x * sa + lightDir.y * ca);
+
     vec2 dispVec = N.xy * 0.78 + lightDir * 0.22;
     float dispLen = length(dispVec);
     vec2 dispDir = (dispLen > 0.001) ? (dispVec / dispLen) : lightDir;
-    float phaseShift = u_dispersion * 0.072;
+    float phaseSpread = 0.19 * spread;
 
     // Gentle continuous flow advection so dots drift subtly with the holographic wave
     vec2 flowAdvectPx = -lightDir * (t * u_dot_scale * 0.55) + N.xy * (u_dot_scale * 0.65 * u_depth_warp);
@@ -237,7 +251,6 @@ void main() {
     // Reveal wave geometry (active when u_reveal >= 0.0)
     float isRevealing = step(-0.5, u_reveal);
     float rev = clamp(u_reveal, 0.0, 1.0);
-    // Silky cubic-quintic ease-in-out
     float prog = rev * rev * rev * (rev * (rev * 6.0 - 15.0) + 10.0);
     float baseSweepY = mix(1.26, -0.28, prog);
     float frontCurve = 0.055 * sin(v_uv.x * 3.2 - t * 1.15)
@@ -255,49 +268,60 @@ void main() {
     vec2 revealAdvectPx = vec2(sin(v_uv.x * 5.2 + t * 1.8) * 0.9, -2.4) * (sweepPush * u_dot_scale * 2.2);
     vec2 totalAdvectPx = flowAdvectPx + revealAdvectPx;
 
-    // 3 analytically dispersed waiting channels (single volumeMap fetch!)
-    float iR = evalWaveAroundObject(p, smoothDepth, edgeMask, N, lightDir, orthoDir, t,  phaseShift);
-    float iG = evalWaveAroundObject(p, smoothDepth, edgeMask, N, lightDir, orthoDir, t,  0.0);
-    float iB = evalWaveAroundObject(p, smoothDepth, edgeMask, N, lightDir, orthoDir, t, -phaseShift);
+    // 3 distinct overlapping optical wave channels (single volumeMap fetch!)
+    float iR = evalWaveChannel(p, smoothDepth, edgeMask, N, lightDirR, t, 1.00 + 0.14 * spread, 1.00 + 0.09 * spread, 1.00 + 0.22 * spread,  phaseSpread);
+    float iG = evalWaveChannel(p, smoothDepth, edgeMask, N, lightDirG, t, 1.00,                 1.00,                 1.00,                 0.0);
+    float iB = evalWaveChannel(p, smoothDepth, edgeMask, N, lightDirB, t, 1.00 - 0.13 * spread, 1.00 - 0.08 * spread, 1.00 - 0.20 * spread, -phaseSpread);
 
     // During reveal: the live waiting dots BELOW the wave keep moving normally until swept away,
-    // while the sweeping wave crest blends seamlessly in the EXACT SAME palette & dot lattice!
-    float cShift = u_dispersion * 0.020;
-    float crestR = (exp(-pow((signedY - cShift) * 6.8, 2.0)) * 0.95
-                  + exp(-pow(max(signedY - cShift, 0.0) * 4.2, 2.0)) * 0.42) * waveIO * isRevealing;
-    float crestG = (exp(-pow( signedY           * 6.8, 2.0)) * 0.95
-                  + exp(-pow(max(signedY,          0.0) * 4.2, 2.0)) * 0.42) * waveIO * isRevealing;
-    float crestB = (exp(-pow((signedY + cShift) * 6.8, 2.0)) * 0.95
-                  + exp(-pow(max(signedY + cShift, 0.0) * 4.2, 2.0)) * 0.42) * waveIO * isRevealing;
+    // while the sweeping wave crest separates cleanly into R / G / B in the exact same prismatic palette!
+    float cShift = 0.042 * spread;
+    float crestR = (exp(-pow((signedY - cShift) * 6.5, 2.0)) * 0.96
+                  + exp(-pow(max(signedY - cShift, 0.0) * 4.0, 2.0)) * 0.44) * waveIO * isRevealing;
+    float crestG = (exp(-pow( signedY           * 6.5, 2.0)) * 0.96
+                  + exp(-pow(max(signedY,          0.0) * 4.0, 2.0)) * 0.44) * waveIO * isRevealing;
+    float crestB = (exp(-pow((signedY + cShift) * 6.5, 2.0)) * 0.96
+                  + exp(-pow(max(signedY + cShift, 0.0) * 4.0, 2.0)) * 0.44) * waveIO * isRevealing;
 
     // Combine waiting field (kept alive below wave, dissolved smoothly behind it) + reveal wave crest
     float waitWeight = mix(fadeIn, belowMask, isRevealing);
-    float eR = clamp(iR * waitWeight + crestR, 0.0, 1.30);
-    float eG = clamp(iG * waitWeight + crestG, 0.0, 1.30);
-    float eB = clamp(iB * waitWeight + crestB, 0.0, 1.30);
+    float eR = clamp(iR * waitWeight + crestR, 0.0, 1.32);
+    float eG = clamp(iG * waitWeight + crestG, 0.0, 1.32);
+    float eB = clamp(iB * waitWeight + crestB, 0.0, 1.32);
     float eAvg = (eR + eG + eB) * 0.333333;
 
-    // Unified alive micro-lens halftone dots (identical colors & spacing across wait + reveal!)
-    vec2 dotShiftPx = dispDir * (u_dot_scale * 0.22 * clamp(u_dispersion, 0.0, 1.6));
-    float rR = mix(0.05, 0.36, smoothstep(0.03, 0.95, eR));
-    float rG = mix(0.05, 0.36, smoothstep(0.03, 0.95, eG));
-    float rB = mix(0.05, 0.36, smoothstep(0.03, 0.95, eB));
+    // Unified alive micro-lens halftone dots with distinct sub-pixel RGB separation
+    vec2 dotShiftPx = dispDir * (u_dot_scale * 0.34 * clamp(spread, 0.0, 1.8));
+    vec2 dotOrthoPx = vec2(-dispDir.y, dispDir.x) * (u_dot_scale * 0.18 * clamp(spread, 0.0, 1.8));
+    float rR = mix(0.05, 0.38, smoothstep(0.03, 0.95, eR));
+    float rG = mix(0.05, 0.38, smoothstep(0.03, 0.95, eG));
+    float rB = mix(0.05, 0.38, smoothstep(0.03, 0.95, eB));
 
-    float dR = aliveMicroDot(px + dotShiftPx, u_dot_scale, rR, t, totalAdvectPx);
-    float dG = aliveMicroDot(px,              u_dot_scale, rG, t, totalAdvectPx);
-    float dB = aliveMicroDot(px - dotShiftPx, u_dot_scale, rB, t, totalAdvectPx);
+    float dR = aliveMicroDot(px + dotShiftPx,               u_dot_scale, rR, t,       totalAdvectPx);
+    float dG = aliveMicroDot(px + dotOrthoPx,               u_dot_scale, rG, t * 1.03, totalAdvectPx);
+    float dB = aliveMicroDot(px - dotShiftPx - dotOrthoPx,  u_dot_scale, rB, t * 0.97, totalAdvectPx);
 
-    float slope = clamp(1.0 - N.z, 0.0, 1.0);
-    float dispTint = clamp(u_dispersion * (0.45 + 0.55 * max(slope, edgeMask)), 0.0, 1.2);
-    vec3 tintR = mix(vec3(1.00, 0.98, 0.95), vec3(1.00, 0.78, 0.42), 0.46 * dispTint);
-    vec3 tintG = mix(vec3(0.96, 1.00, 0.98), vec3(0.45, 0.96, 0.92), 0.42 * dispTint);
-    vec3 tintB = mix(vec3(0.95, 0.97, 1.00), vec3(0.76, 0.46, 1.00), 0.48 * dispTint);
+    // Rich prismatic RGB phosphor colors: vivid coral-red/amber, emerald-cyan, and cobalt-blue/violet!
+    // Where R + G + B overlap strongly -> naturally converge to luminous pearl-white!
+    float colorSat = clamp(0.45 + 0.55 * spread, 0.0, 1.0);
+    vec3 tintR = mix(vec3(1.00, 0.96, 0.92), vec3(1.00, 0.30, 0.24), colorSat); // coral-red / warm amber
+    vec3 tintG = mix(vec3(0.94, 1.00, 0.98), vec3(0.18, 0.96, 0.72), colorSat); // emerald-cyan
+    vec3 tintB = mix(vec3(0.92, 0.95, 1.00), vec3(0.32, 0.46, 1.00), colorSat); // cobalt-blue / violet
 
-    vec3 dotLayer = (tintR * (dR * eR * smoothstep(0.025, 0.22, eR))
-                  +  tintG * (dG * eG * smoothstep(0.025, 0.22, eG))
-                  +  tintB * (dB * eB * smoothstep(0.025, 0.22, eB))) * 0.62;
-    vec3 sheenColor = vec3(eR, eG, eB) * mix(vec3(0.86, 0.89, 0.96), vec3(0.96, 0.88, 0.92), 0.35 * slope);
-    vec3 underSheen = pow(clamp(sheenColor * 0.80, 0.0, 1.0), vec3(1.55)) * 0.26;
+    // Subtle warm-gold & magenta harmonic drift across wave crests
+    float gradWave = 0.5 + 0.5 * sin(dot(p, lightDir) * 3.1 - t * 0.55);
+    tintR = mix(tintR, vec3(1.00, 0.68, 0.18), 0.35 * gradWave * colorSat);
+    tintB = mix(tintB, vec3(0.76, 0.32, 1.00), 0.35 * (1.0 - gradWave) * colorSat);
+
+    vec3 dotLayer = (tintR * (dR * eR * smoothstep(0.025, 0.20, eR))
+                  +  tintG * (dG * eG * smoothstep(0.025, 0.20, eG))
+                  +  tintB * (dB * eB * smoothstep(0.025, 0.20, eB))) * 0.74;
+
+    // Soft colorful iridescent gradient sheen underneath the micro-dots (red/amber -> cyan -> blue)
+    vec3 sheenRgb = tintR * pow(clamp(eR * 0.85, 0.0, 1.0), 1.50)
+                  + tintG * pow(clamp(eG * 0.85, 0.0, 1.0), 1.50)
+                  + tintB * pow(clamp(eB * 0.85, 0.0, 1.0), 1.50);
+    vec3 underSheen = sheenRgb * 0.20;
 
     vec2 edgeD = min(v_uv, 1.0 - v_uv);
     float frameSoft = smoothstep(0.0, 0.065, min(edgeD.x, edgeD.y));
