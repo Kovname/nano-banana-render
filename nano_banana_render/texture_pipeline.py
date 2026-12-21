@@ -327,6 +327,47 @@ def _store_render_settings(scene) -> dict:
     return snap
 
 
+def _restore_image_settings(image_settings, media_type, file_format, color_mode, color_depth):
+    if media_type is not None and hasattr(image_settings, 'media_type'):
+        try:
+            image_settings.media_type = media_type
+        except TypeError:
+            pass
+    for attr, val in (
+        ('file_format', file_format),
+        ('color_mode', color_mode),
+        ('color_depth', color_depth),
+    ):
+        try:
+            setattr(image_settings, attr, val)
+        except TypeError:
+            pass
+
+
+def _restore_view_settings(scene, snap: dict):
+    if 'view_transform' not in snap:
+        return
+    try:
+        scene.view_settings.view_transform = snap['view_transform']
+        scene.view_settings.look = snap.get('look', 'None')
+        scene.view_settings.exposure = snap.get('exposure', 0.0)
+        scene.view_settings.gamma = snap.get('gamma', 1.0)
+    except Exception:
+        pass
+
+
+def _restore_eevee_settings(scene, snap: dict):
+    if not hasattr(scene, 'eevee'):
+        return
+    eevee = scene.eevee
+    for attr in ('use_shadows', 'use_ssr', 'use_gtao', 'use_bloom'):
+        if snap.get(attr) is not None:
+            try:
+                setattr(eevee, attr, snap[attr])
+            except Exception:
+                pass
+
+
 def _restore_render_settings(scene, snap: dict):
     """Restore previously saved render settings."""
     render = scene.render
@@ -336,32 +377,18 @@ def _restore_render_settings(scene, snap: dict):
     render.resolution_y = snap['resolution_y']
     render.resolution_percentage = snap['resolution_percentage']
     render.filepath = snap['filepath']
-    if snap.get('media_type') is not None and hasattr(render.image_settings, 'media_type'):
-        try:
-            render.image_settings.media_type = snap['media_type']
-        except TypeError:
-            pass
-    for attr, val in (
-        ('file_format', snap['file_format']),
-        ('color_mode', snap['color_mode']),
-        ('color_depth', snap.get('color_depth', '8')),
-    ):
-        try:
-            setattr(render.image_settings, attr, val)
-        except TypeError:
-            pass
+    _restore_image_settings(
+        render.image_settings,
+        snap.get('media_type'),
+        snap['file_format'],
+        snap['color_mode'],
+        snap.get('color_depth', '8'),
+    )
     scene.camera = snap['active_camera']
     scene.use_nodes = snap.get('use_nodes', False)
 
     # Restore color management
-    if 'view_transform' in snap:
-        try:
-            scene.view_settings.view_transform = snap['view_transform']
-            scene.view_settings.look = snap.get('look', 'None')
-            scene.view_settings.exposure = snap.get('exposure', 0.0)
-            scene.view_settings.gamma = snap.get('gamma', 1.0)
-        except Exception:
-            pass
+    _restore_view_settings(scene, snap)
 
     vl = bpy.context.view_layer
     if hasattr(vl, 'use_pass_mist'):
@@ -369,14 +396,7 @@ def _restore_render_settings(scene, snap: dict):
     if hasattr(vl, 'use_pass_combined'):
         vl.use_pass_combined = snap.get('use_pass_combined', True)
 
-    if hasattr(scene, 'eevee'):
-        eevee = scene.eevee
-        for attr in ('use_shadows', 'use_ssr', 'use_gtao', 'use_bloom'):
-            if snap.get(attr) is not None:
-                try:
-                    setattr(eevee, attr, snap[attr])
-                except Exception:
-                    pass
+    _restore_eevee_settings(scene, snap)
 
 
 def setup_flat_render(scene, resolution: int = 1024):
@@ -468,27 +488,127 @@ def setup_mist_render(scene, resolution: int = 1024):
         print("[TEX PIPE] Combined pass disabled — pure mist only")
 
 
-def _get_viewport_context():
-    """Find the 3D viewport area and return context override dict."""
+def _find_view3d_space(area):
+    for space in area.spaces:
+        if space.type == 'VIEW_3D':
+            return space
+    return None
+
+
+def _find_window_region(area):
+    for region in area.regions:
+        if region.type == 'WINDOW':
+            return region
+    return None
+
+
+def _find_view3d_area():
+    """Return (window, area) for the first VIEW_3D area across all windows."""
     for window in bpy.context.window_manager.windows:
         for area in window.screen.areas:
             if area.type == 'VIEW_3D':
-                for space in area.spaces:
-                    if space.type == 'VIEW_3D':
-                        region = None
-                        for r in area.regions:
-                            if r.type == 'WINDOW':
-                                region = r
-                                break
-                        return {
-                            'window': window,
-                            'screen': window.screen,
-                            'scene': bpy.context.scene,
-                            'area': area,
-                            'region': region,
-                            'space_data': space,
-                        }
+                return window, area
+    return None, None
+
+
+def _build_viewport_context_for_window(window):
+    for area in window.screen.areas:
+        if area.type != 'VIEW_3D':
+            continue
+        space = _find_view3d_space(area)
+        if space is not None:
+            return {
+                'window': window,
+                'screen': window.screen,
+                'scene': bpy.context.scene,
+                'area': area,
+                'region': _find_window_region(area),
+                'space_data': space,
+            }
     return None
+
+
+def _get_viewport_context():
+    """Find the 3D viewport area and return context override dict."""
+    for window in bpy.context.window_manager.windows:
+        ctx = _build_viewport_context_for_window(window)
+        if ctx is not None:
+            return ctx
+    return None
+
+
+def _set_if_hasattr(obj, attr: str, value) -> None:
+    if hasattr(obj, attr):
+        setattr(obj, attr, value)
+
+
+def _restore_if_not_none(obj, attr: str, value) -> None:
+    if value is not None and hasattr(obj, attr):
+        setattr(obj, attr, value)
+
+
+def _capture_mist_viewport_state(scene, space_data) -> dict:
+    overlay = space_data.overlay
+    img_settings = scene.render.image_settings
+    return {
+        'camera': scene.camera,
+        'filepath': scene.render.filepath,
+        'media_type': getattr(img_settings, 'media_type', None),
+        'file_format': img_settings.file_format,
+        'color_mode': img_settings.color_mode,
+        'color_depth': img_settings.color_depth,
+        'shading_type': space_data.shading.type,
+        'render_pass': getattr(space_data.shading, 'render_pass', None),
+        'use_scene_world': getattr(space_data.shading, 'use_scene_world', None),
+        'show_overlays': getattr(overlay, 'show_overlays', None),
+        'show_gizmo': getattr(space_data, 'show_gizmo', None),
+        'show_gizmo_navigate': getattr(space_data, 'show_gizmo_navigate', None),
+        'view_perspective': space_data.region_3d.view_perspective if space_data.region_3d else None,
+    }
+
+
+def _configure_mist_viewport(scene, camera_obj, output_path: str, space_data) -> None:
+    overlay = space_data.overlay
+    scene.camera = camera_obj
+
+    if space_data.region_3d:
+        space_data.region_3d.view_perspective = 'CAMERA'
+
+    space_data.shading.type = 'MATERIAL'
+    _set_if_hasattr(space_data.shading, 'render_pass', 'MIST')
+    _set_if_hasattr(space_data.shading, 'use_scene_world', True)
+
+    _set_if_hasattr(overlay, 'show_overlays', False)
+    _set_if_hasattr(space_data, 'show_gizmo', False)
+    _set_if_hasattr(space_data, 'show_gizmo_navigate', False)
+
+    scene.render.filepath = output_path
+    _set_if_hasattr(scene.render.image_settings, 'media_type', 'IMAGE')
+    scene.render.image_settings.file_format = 'PNG'
+    scene.render.image_settings.color_mode = 'RGB'
+    scene.render.image_settings.color_depth = '8'
+
+
+def _restore_mist_viewport_state(scene, space_data, state: dict) -> None:
+    overlay = space_data.overlay
+    _restore_if_not_none(space_data.shading, 'render_pass', state['render_pass'])
+    if state['shading_type']:
+        space_data.shading.type = state['shading_type']
+    _restore_if_not_none(space_data.shading, 'use_scene_world', state['use_scene_world'])
+    _restore_if_not_none(overlay, 'show_overlays', state['show_overlays'])
+    _restore_if_not_none(space_data, 'show_gizmo', state['show_gizmo'])
+    _restore_if_not_none(space_data, 'show_gizmo_navigate', state['show_gizmo_navigate'])
+    if state['view_perspective'] is not None and space_data.region_3d:
+        space_data.region_3d.view_perspective = state['view_perspective']
+    scene.camera = state['camera']
+    scene.render.filepath = state['filepath']
+    _restore_image_settings(
+        scene.render.image_settings,
+        state['media_type'],
+        state['file_format'],
+        state['color_mode'],
+        state['color_depth'],
+    )
 
 
 def render_single_view_mist(scene, camera_obj, output_path: str):
@@ -499,86 +619,22 @@ def render_single_view_mist(scene, camera_obj, output_path: str):
     3. Disable overlays + gizmos
     4. bpy.ops.render.opengl(write_still=True)
     """
-    import bpy
-
-    # ── Find 3D viewport ──
-    viewport_window = None
-    viewport_screen = None
-    viewport_area = None
-    for window in bpy.context.window_manager.windows:
-        for area in window.screen.areas:
-            if area.type == 'VIEW_3D':
-                viewport_window = window
-                viewport_screen = window.screen
-                viewport_area = area
-                break
-        if viewport_area:
-            break
-
+    viewport_window, viewport_area = _find_view3d_area()
     if not viewport_area:
         raise RuntimeError("No 3D viewport available for mist render")
 
-    space_data = None
-    for space in viewport_area.spaces:
-        if space.type == 'VIEW_3D':
-            space_data = space
-            break
-
+    space_data = _find_view3d_space(viewport_area)
     if not space_data:
         raise RuntimeError("Cannot access viewport settings")
 
-    overlay = space_data.overlay
-
-    # ── Save original state (same fields as depth_utils) ──
-    old_cam = scene.camera
-    old_filepath = scene.render.filepath
-    old_media_type = getattr(scene.render.image_settings, 'media_type', None)
-    old_file_format = scene.render.image_settings.file_format
-    old_color_mode = scene.render.image_settings.color_mode
-    old_color_depth = scene.render.image_settings.color_depth
-    old_shading_type = space_data.shading.type
-    old_render_pass = getattr(space_data.shading, 'render_pass', None)
-    old_use_scene_world = getattr(space_data.shading, 'use_scene_world', None)
-    old_show_overlays = getattr(overlay, 'show_overlays', None)
-    old_show_gizmo = getattr(space_data, 'show_gizmo', None)
-    old_show_gizmo_navigate = getattr(space_data, 'show_gizmo_navigate', None)
-    old_persp = space_data.region_3d.view_perspective if space_data.region_3d else None
+    state = _capture_mist_viewport_state(scene, space_data)
 
     try:
-        # ── Set camera ──
-        scene.camera = camera_obj
+        _configure_mist_viewport(scene, camera_obj, output_path, space_data)
 
-        # ── Switch viewport to CAMERA VIEW ──
-        if space_data.region_3d:
-            space_data.region_3d.view_perspective = 'CAMERA'
-
-        # ── MATERIAL shading + MIST pass ──
-        space_data.shading.type = 'MATERIAL'
-        if hasattr(space_data.shading, 'render_pass'):
-            space_data.shading.render_pass = 'MIST'
-        if hasattr(space_data.shading, 'use_scene_world'):
-            space_data.shading.use_scene_world = True
-
-        # ── Disable ALL overlays + gizmos ──
-        if hasattr(overlay, 'show_overlays'):
-            overlay.show_overlays = False
-        if hasattr(space_data, 'show_gizmo'):
-            space_data.show_gizmo = False
-        if hasattr(space_data, 'show_gizmo_navigate'):
-            space_data.show_gizmo_navigate = False
-
-        # ── Render output settings (same as depth_utils) ──
-        scene.render.filepath = output_path
-        if hasattr(scene.render.image_settings, 'media_type'):
-            scene.render.image_settings.media_type = 'IMAGE'
-        scene.render.image_settings.file_format = 'PNG'
-        scene.render.image_settings.color_mode = 'RGB'
-        scene.render.image_settings.color_depth = '8'
-
-        # ── Execute viewport render (exact same as depth_utils) ──
         override_context = {
             'window': viewport_window,
-            'screen': viewport_screen,
+            'screen': viewport_window.screen,
             'scene': scene,
             'area': viewport_area,
             'region': viewport_area.regions[-1],
@@ -591,37 +647,7 @@ def render_single_view_mist(scene, camera_obj, output_path: str):
         print(f"[TEX PIPE] Mist rendered: {output_path}")
 
     finally:
-        # ── Restore everything (same order as depth_utils) ──
-        if old_render_pass is not None and hasattr(space_data.shading, 'render_pass'):
-            space_data.shading.render_pass = old_render_pass
-        if old_shading_type:
-            space_data.shading.type = old_shading_type
-        if old_use_scene_world is not None and hasattr(space_data.shading, 'use_scene_world'):
-            space_data.shading.use_scene_world = old_use_scene_world
-        if old_show_overlays is not None and hasattr(overlay, 'show_overlays'):
-            overlay.show_overlays = old_show_overlays
-        if old_show_gizmo is not None and hasattr(space_data, 'show_gizmo'):
-            space_data.show_gizmo = old_show_gizmo
-        if old_show_gizmo_navigate is not None and hasattr(space_data, 'show_gizmo_navigate'):
-            space_data.show_gizmo_navigate = old_show_gizmo_navigate
-        if old_persp is not None and space_data.region_3d:
-            space_data.region_3d.view_perspective = old_persp
-        scene.camera = old_cam
-        scene.render.filepath = old_filepath
-        if old_media_type is not None and hasattr(scene.render.image_settings, 'media_type'):
-            try:
-                scene.render.image_settings.media_type = old_media_type
-            except TypeError:
-                pass
-        for attr, val in (
-            ('file_format', old_file_format),
-            ('color_mode', old_color_mode),
-            ('color_depth', old_color_depth),
-        ):
-            try:
-                setattr(scene.render.image_settings, attr, val)
-            except TypeError:
-                pass
+        _restore_mist_viewport_state(scene, space_data, state)
 
     return output_path
 
@@ -827,6 +853,30 @@ def mask_with_depth(texture_paths: list, depth_paths: list) -> list:
 #  5.  UV PROJECTION & TEXTURE SHADER ASSEMBLY
 # ══════════════════════════════════════════════════════════════════
 
+def _project_from_view_in_area(area) -> bool:
+    """Switch a VIEW_3D area to camera view, run project_from_view, and restore."""
+    space = _find_view3d_space(area)
+    r3d = space.region_3d if space else None
+    old_persp = r3d.view_perspective if r3d else 'PERSP'
+    if r3d:
+        r3d.view_perspective = 'CAMERA'
+
+    region = _find_window_region(area)
+    success = False
+    if region is not None:
+        with bpy.context.temp_override(area=area, region=region):
+            bpy.ops.uv.project_from_view(
+                camera_bounds=True,
+                correct_aspect=True,
+                scale_to_bounds=False,
+            )
+        success = True
+
+    if r3d:
+        r3d.view_perspective = old_persp
+    return success
+
+
 def _project_uvs_from_camera(obj, cam_obj, uv_layer_name: str):
     """Project UVs using Blender's project_from_view (exact camera match).
 
@@ -847,35 +897,12 @@ def _project_uvs_from_camera(obj, cam_obj, uv_layer_name: str):
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.ops.mesh.select_all(action='SELECT')
 
-        for area in bpy.context.screen.areas:
-            if area.type != 'VIEW_3D':
-                continue
-
-            # Switch viewport to camera
-            r3d = None
-            old_persp = 'PERSP'
-            for space in area.spaces:
-                if space.type == 'VIEW_3D':
-                    r3d = space.region_3d
-                    old_persp = r3d.view_perspective
-                    r3d.view_perspective = 'CAMERA'
-                    break
-
-            for region in area.regions:
-                if region.type == 'WINDOW':
-                    with bpy.context.temp_override(area=area, region=region):
-                        bpy.ops.uv.project_from_view(
-                            camera_bounds=True,
-                            correct_aspect=True,
-                            scale_to_bounds=False,
-                        )
-                    success = True
-                    break
-
-            # Restore viewport
-            if r3d:
-                r3d.view_perspective = old_persp
-            break
+        view3d_area = next(
+            (area for area in bpy.context.screen.areas if area.type == 'VIEW_3D'),
+            None,
+        )
+        if view3d_area is not None:
+            success = _project_from_view_in_area(view3d_area)
 
         bpy.ops.object.mode_set(mode='OBJECT')
 
@@ -953,6 +980,228 @@ def _setup_base_color_mix(group, base_img_node, proj_img_node, mix_factor, locat
             
         return mix_rgb
 
+_PROJ_ROW_H = 550
+_PROJ_COL_UV = -1600
+_PROJ_COL_UV2 = -1350
+_PROJ_COL_COMB = -1100
+_PROJ_COL_TEX = -800
+_PROJ_COL_MASK = -1350
+_PROJ_COL_RAMP = -1000
+_PROJ_COL_WMUL = -400
+_PROJ_COL_WSUM = 0
+_PROJ_COL_FINAL = 400
+_PROJ_PRIORITY_VIEWS = frozenset({'Front', 'Back'})
+_PROJ_FRAME_HUES = (
+    (0.28, 0.34, 0.48), (0.28, 0.44, 0.38),
+    (0.38, 0.34, 0.48), (0.44, 0.38, 0.28),
+    (0.28, 0.42, 0.28), (0.44, 0.28, 0.38),
+)
+
+
+def _add_camera_uv_nodes(nodes, links, geom, frame, cam_obj, view_name: str, row_y: int):
+    ortho = cam_obj.data.ortho_scale
+    mat_w = cam_obj.matrix_world
+    cam_right = mat_w.to_3x3() @ Vector((1, 0, 0))
+    cam_up = mat_w.to_3x3() @ Vector((0, 1, 0))
+    cam_pos = mat_w.translation
+
+    # Precompute projection constants:
+    #   u = dot(world_pos, cam_right/ortho) + offset_u
+    #   v = dot(world_pos, cam_up/ortho)    + offset_v
+    u_dir = cam_right / ortho
+    u_off = -cam_pos.dot(cam_right) / ortho + 0.5
+    v_dir = cam_up / ortho
+    v_off = -cam_pos.dot(cam_up) / ortho + 0.5
+
+    dot_u = nodes.new('ShaderNodeVectorMath')
+    dot_u.operation = 'DOT_PRODUCT'
+    dot_u.label = f"U {view_name}"
+    dot_u.location = (_PROJ_COL_UV, row_y)
+    dot_u.parent = frame
+    links.new(geom.outputs['Position'], dot_u.inputs[0])
+    dot_u.inputs[1].default_value = (u_dir.x, u_dir.y, u_dir.z)
+
+    add_u = nodes.new('ShaderNodeMath')
+    add_u.operation = 'ADD'
+    add_u.label = f"U+ {view_name}"
+    add_u.location = (_PROJ_COL_UV2, row_y)
+    add_u.parent = frame
+    links.new(dot_u.outputs['Value'], add_u.inputs[0])
+    add_u.inputs[1].default_value = u_off
+
+    dot_v = nodes.new('ShaderNodeVectorMath')
+    dot_v.operation = 'DOT_PRODUCT'
+    dot_v.label = f"V {view_name}"
+    dot_v.location = (_PROJ_COL_UV, row_y - 100)
+    dot_v.parent = frame
+    links.new(geom.outputs['Position'], dot_v.inputs[0])
+    dot_v.inputs[1].default_value = (v_dir.x, v_dir.y, v_dir.z)
+
+    add_v = nodes.new('ShaderNodeMath')
+    add_v.operation = 'ADD'
+    add_v.label = f"V+ {view_name}"
+    add_v.location = (_PROJ_COL_UV2, row_y - 100)
+    add_v.parent = frame
+    links.new(dot_v.outputs['Value'], add_v.inputs[0])
+    add_v.inputs[1].default_value = v_off
+
+    combine = nodes.new('ShaderNodeCombineXYZ')
+    combine.label = f"UV {view_name}"
+    combine.location = (_PROJ_COL_COMB, row_y - 50)
+    combine.parent = frame
+    links.new(add_u.outputs['Value'], combine.inputs['X'])
+    links.new(add_v.outputs['Value'], combine.inputs['Y'])
+    combine.inputs['Z'].default_value = 0.0
+    return combine
+
+
+def _add_camera_facing_mask(nodes, links, geom, frame, cam_info: dict, view_name: str, row_y: int):
+    # Facing mask: raw weight = max(0, dot(normal, cam_dir))^N
+    pos_dir = cam_info.get('pos_dir') or _name_to_pos_dir(view_name)
+    if pos_dir is None:
+        pos_dir = Vector((0, 0, 1))
+
+    mask_dot = nodes.new('ShaderNodeVectorMath')
+    mask_dot.operation = 'DOT_PRODUCT'
+    mask_dot.label = f"Face {view_name}"
+    mask_dot.location = (_PROJ_COL_MASK, row_y - 220)
+    mask_dot.parent = frame
+    links.new(geom.outputs['Normal'], mask_dot.inputs[0])
+    mask_dot.inputs[1].default_value = (pos_dir.x, pos_dir.y, pos_dir.z)
+
+    clamp = nodes.new('ShaderNodeMath')
+    clamp.operation = 'MAXIMUM'
+    clamp.label = "Clamp"
+    clamp.location = (_PROJ_COL_RAMP, row_y - 220)
+    clamp.parent = frame
+    clamp.hide = True
+    links.new(mask_dot.outputs['Value'], clamp.inputs[0])
+    clamp.inputs[1].default_value = 0.0
+
+    # Power: Front/Back = 1.5 (broad), others = 3.0 (tight)
+    pw = 1.5 if view_name in _PROJ_PRIORITY_VIEWS else 3.0
+    power = nodes.new('ShaderNodeMath')
+    power.operation = 'POWER'
+    power.label = f"^{pw}"
+    power.location = (_PROJ_COL_RAMP + 180, row_y - 220)
+    power.parent = frame
+    power.hide = True
+    links.new(clamp.outputs['Value'], power.inputs[0])
+    power.inputs[1].default_value = pw
+
+    # Priority boost: Front/Back × 2.0 for dominance
+    weight_out = power.outputs['Value']
+    if view_name in _PROJ_PRIORITY_VIEWS:
+        boost = nodes.new('ShaderNodeMath')
+        boost.operation = 'MULTIPLY'
+        boost.label = "Boost ×2"
+        boost.location = (_PROJ_COL_RAMP + 360, row_y - 220)
+        boost.parent = frame
+        boost.hide = True
+        links.new(power.outputs['Value'], boost.inputs[0])
+        boost.inputs[1].default_value = 2.0
+        weight_out = boost.outputs['Value']
+    return weight_out
+
+
+def _add_camera_projection_nodes(nodes, links, geom, cam_info: dict, tex_path: str, idx: int) -> dict:
+    view_name = cam_info['name']
+    row_y = -idx * _PROJ_ROW_H
+
+    frame = nodes.new('NodeFrame')
+    frame.label = view_name
+    frame.use_custom_color = True
+    frame.color = _PROJ_FRAME_HUES[idx % len(_PROJ_FRAME_HUES)]
+    frame.label_size = 18
+
+    combine = _add_camera_uv_nodes(nodes, links, geom, frame, cam_info['camera'], view_name, row_y)
+
+    tex_node = nodes.new('ShaderNodeTexImage')
+    tex_node.label = f"Tex {view_name}"
+    tex_node.location = (_PROJ_COL_TEX, row_y - 50)
+    tex_node.width = 220
+    tex_node.parent = frame
+    img = bpy.data.images.load(tex_path, check_existing=False)
+    img.name = f"NB_Tex_{view_name}"
+    tex_node.image = img
+    links.new(combine.outputs['Vector'], tex_node.inputs['Vector'])
+
+    weight_out = _add_camera_facing_mask(nodes, links, geom, frame, cam_info, view_name, row_y)
+    return {
+        'color': tex_node.outputs['Color'],
+        'weight': weight_out,
+        'name': view_name,
+        'row_y': row_y,
+        'frame': frame,
+    }
+
+
+def _build_weight_sum_node(nodes, links, cam_data: list):
+    weight_sum = cam_data[0]['weight']
+    for i in range(1, len(cam_data)):
+        add_w = nodes.new('ShaderNodeMath')
+        add_w.operation = 'ADD'
+        add_w.label = f"Σ w{i}"
+        add_w.location = (_PROJ_COL_WSUM, -i * 80)
+        links.new(weight_sum, add_w.inputs[0])
+        links.new(cam_data[i]['weight'], add_w.inputs[1])
+        weight_sum = add_w.outputs['Value']
+
+    safe_sum = nodes.new('ShaderNodeMath')
+    safe_sum.operation = 'MAXIMUM'
+    safe_sum.label = "Safe÷"
+    safe_sum.location = (_PROJ_COL_WSUM + 200, 0)
+    links.new(weight_sum, safe_sum.inputs[0])
+    safe_sum.inputs[1].default_value = 0.001
+    return safe_sum
+
+
+def _create_blend_mix_node(nodes, links, name: str, row_y: int, fac_socket, prev_color, color_socket):
+    if bpy.app.version >= (4, 0, 0):
+        mix = nodes.new('ShaderNodeMix')
+        mix.data_type = 'RGBA'
+        mix.blend_type = 'MIX'
+        mix.clamp_factor = True
+        mix.label = f"Blend {name}"
+        mix.location = (_PROJ_COL_FINAL, row_y)
+        links.new(fac_socket, mix.inputs['Factor'])
+        if prev_color is None:
+            mix.inputs[6].default_value = (0, 0, 0, 1)
+        else:
+            links.new(prev_color, mix.inputs[6])
+        links.new(color_socket, mix.inputs[7])
+        return mix.outputs[2]
+
+    mix = nodes.new('ShaderNodeMixRGB')
+    mix.blend_type = 'MIX'
+    mix.label = f"Blend {name}"
+    mix.location = (_PROJ_COL_FINAL, row_y)
+    links.new(fac_socket, mix.inputs['Fac'])
+    if prev_color is None:
+        mix.inputs['Color1'].default_value = (0, 0, 0, 1)
+    else:
+        links.new(prev_color, mix.inputs['Color1'])
+    links.new(color_socket, mix.inputs['Color2'])
+    return mix.outputs['Color']
+
+
+def _blend_camera_colors(nodes, links, cam_data: list, safe_sum):
+    prev_color = None
+    for cd in cam_data:
+        row_y = cd['row_y']
+        div = nodes.new('ShaderNodeMath')
+        div.operation = 'DIVIDE'
+        div.label = f"Norm {cd['name']}"
+        div.location = (_PROJ_COL_WMUL, row_y - 200)
+        links.new(cd['weight'], div.inputs[0])
+        links.new(safe_sum.outputs['Value'], div.inputs[1])
+        prev_color = _create_blend_mix_node(
+            nodes, links, cd['name'], row_y,
+            div.outputs['Value'], prev_color, cd['color'],
+        )
+    return prev_color
+
+
 def _build_projection_group(cameras: list, texture_paths: list):
     """Build a ShaderNodeTree group for multi-view projection.
 
@@ -987,235 +1236,15 @@ def _build_projection_group(cameras: list, texture_paths: list):
     geom.location = (-2000, 0)
     geom.label = "Geometry (shared)"
 
-    # Layout constants
-    ROW_H = 550
-    COL_UV     = -1600
-    COL_UV2    = -1350
-    COL_COMB   = -1100
-    COL_TEX    = -800
-    COL_MASK   = -1350
-    COL_RAMP   = -1000
-    COL_WMUL   = -400
-    COL_WSUM   = 0
-    COL_FINAL  = 400
-
-    hues = [
-        (0.28, 0.34, 0.48), (0.28, 0.44, 0.38),
-        (0.38, 0.34, 0.48), (0.44, 0.38, 0.28),
-        (0.28, 0.42, 0.28), (0.44, 0.28, 0.38),
+    # Stage 1: Create texture + raw weight per camera
+    cam_data = [
+        _add_camera_projection_nodes(nodes, links, geom, cam_info, tex_path, idx)
+        for idx, (cam_info, tex_path) in enumerate(zip(cameras, texture_paths, strict=False))
     ]
 
-    # ═══════════════════════════════════════════════════════════
-    # Stage 1: Create texture + raw weight per camera
-    # ═══════════════════════════════════════════════════════════
-    cam_data = []   # list of (color_output, weight_output, view_name)
-
-    for idx, (cam_info, tex_path) in enumerate(zip(cameras, texture_paths)):
-        view_name = cam_info['name']
-        cam_obj = cam_info['camera']
-        ortho = cam_obj.data.ortho_scale
-
-        # ── Extract camera axes + position ──
-        mat_w = cam_obj.matrix_world
-        cam_right = mat_w.to_3x3() @ Vector((1, 0, 0))
-        cam_up    = mat_w.to_3x3() @ Vector((0, 1, 0))
-        cam_pos   = mat_w.translation
-
-        # Precompute projection constants:
-        #   u = dot(world_pos, cam_right/ortho) + offset_u
-        #   v = dot(world_pos, cam_up/ortho)    + offset_v
-        u_dir = cam_right / ortho
-        u_off = -cam_pos.dot(cam_right) / ortho + 0.5
-        v_dir = cam_up / ortho
-        v_off = -cam_pos.dot(cam_up) / ortho + 0.5
-
-        row_y = -idx * ROW_H
-
-        frame = nodes.new('NodeFrame')
-        frame.label = view_name
-        frame.use_custom_color = True
-        frame.color = hues[idx % len(hues)]
-        frame.label_size = 18
-
-        # ── UV via dot products (hardcoded constants) ──
-        dot_u = nodes.new('ShaderNodeVectorMath')
-        dot_u.operation = 'DOT_PRODUCT'
-        dot_u.label = f"U {view_name}"
-        dot_u.location = (COL_UV, row_y)
-        dot_u.parent = frame
-        links.new(geom.outputs['Position'], dot_u.inputs[0])
-        dot_u.inputs[1].default_value = (u_dir.x, u_dir.y, u_dir.z)
-
-        add_u = nodes.new('ShaderNodeMath')
-        add_u.operation = 'ADD'
-        add_u.label = f"U+ {view_name}"
-        add_u.location = (COL_UV2, row_y)
-        add_u.parent = frame
-        links.new(dot_u.outputs['Value'], add_u.inputs[0])
-        add_u.inputs[1].default_value = u_off
-
-        dot_v = nodes.new('ShaderNodeVectorMath')
-        dot_v.operation = 'DOT_PRODUCT'
-        dot_v.label = f"V {view_name}"
-        dot_v.location = (COL_UV, row_y - 100)
-        dot_v.parent = frame
-        links.new(geom.outputs['Position'], dot_v.inputs[0])
-        dot_v.inputs[1].default_value = (v_dir.x, v_dir.y, v_dir.z)
-
-        add_v = nodes.new('ShaderNodeMath')
-        add_v.operation = 'ADD'
-        add_v.label = f"V+ {view_name}"
-        add_v.location = (COL_UV2, row_y - 100)
-        add_v.parent = frame
-        links.new(dot_v.outputs['Value'], add_v.inputs[0])
-        add_v.inputs[1].default_value = v_off
-
-        combine = nodes.new('ShaderNodeCombineXYZ')
-        combine.label = f"UV {view_name}"
-        combine.location = (COL_COMB, row_y - 50)
-        combine.parent = frame
-        links.new(add_u.outputs['Value'], combine.inputs['X'])
-        links.new(add_v.outputs['Value'], combine.inputs['Y'])
-        combine.inputs['Z'].default_value = 0.0
-
-        # ── Image Texture ──
-        tex_node = nodes.new('ShaderNodeTexImage')
-        tex_node.label = f"Tex {view_name}"
-        tex_node.location = (COL_TEX, row_y - 50)
-        tex_node.width = 220
-        tex_node.parent = frame
-        img = bpy.data.images.load(tex_path, check_existing=False)
-        img.name = f"NB_Tex_{view_name}"
-        tex_node.image = img
-        links.new(combine.outputs['Vector'], tex_node.inputs['Vector'])
-
-        # ── Facing mask: raw weight = max(0, dot(normal, cam_dir))^N ──
-        # Front/Back get lower power (broader coverage) + priority boost
-        # to reduce face/detail distortion from side camera bleeding
-        PRIORITY_VIEWS = {'Front', 'Back'}
-        pos_dir = cam_info.get('pos_dir') or _name_to_pos_dir(view_name)
-        if pos_dir is None:
-            pos_dir = Vector((0, 0, 1))
-
-        mask_dot = nodes.new('ShaderNodeVectorMath')
-        mask_dot.operation = 'DOT_PRODUCT'
-        mask_dot.label = f"Face {view_name}"
-        mask_dot.location = (COL_MASK, row_y - 220)
-        mask_dot.parent = frame
-        links.new(geom.outputs['Normal'], mask_dot.inputs[0])
-        mask_dot.inputs[1].default_value = (
-            pos_dir.x, pos_dir.y, pos_dir.z
-        )
-
-        # Clamp negative (backfacing → 0)
-        clamp = nodes.new('ShaderNodeMath')
-        clamp.operation = 'MAXIMUM'
-        clamp.label = "Clamp"
-        clamp.location = (COL_RAMP, row_y - 220)
-        clamp.parent = frame
-        clamp.hide = True
-        links.new(mask_dot.outputs['Value'], clamp.inputs[0])
-        clamp.inputs[1].default_value = 0.0
-
-        # Power: Front/Back = 1.5 (broad), others = 3.0 (tight)
-        pw = 1.5 if view_name in PRIORITY_VIEWS else 3.0
-        power = nodes.new('ShaderNodeMath')
-        power.operation = 'POWER'
-        power.label = f"^{pw}"
-        power.location = (COL_RAMP + 180, row_y - 220)
-        power.parent = frame
-        power.hide = True
-        links.new(clamp.outputs['Value'], power.inputs[0])
-        power.inputs[1].default_value = pw
-
-        # Priority boost: Front/Back × 2.0 for dominance
-        weight_out = power.outputs['Value']
-        if view_name in PRIORITY_VIEWS:
-            boost = nodes.new('ShaderNodeMath')
-            boost.operation = 'MULTIPLY'
-            boost.label = "Boost ×2"
-            boost.location = (COL_RAMP + 360, row_y - 220)
-            boost.parent = frame
-            boost.hide = True
-            links.new(power.outputs['Value'], boost.inputs[0])
-            boost.inputs[1].default_value = 2.0
-            weight_out = boost.outputs['Value']
-
-        cam_data.append({
-            'color': tex_node.outputs['Color'],
-            'weight': weight_out,
-            'name': view_name,
-            'row_y': row_y,
-            'frame': frame,
-        })
-
-    # ═══════════════════════════════════════════════════════════
     # Stage 2: Normalized weight blending (weights sum to 1.0)
-    #   Eliminates seams — each point has smooth, balanced weights
-    # ═══════════════════════════════════════════════════════════
-
-    # Sum all weights
-    if len(cam_data) == 1:
-        weight_sum = cam_data[0]['weight']
-    else:
-        weight_sum = cam_data[0]['weight']
-        for i in range(1, len(cam_data)):
-            add_w = nodes.new('ShaderNodeMath')
-            add_w.operation = 'ADD'
-            add_w.label = f"Σ w{i}"
-            add_w.location = (COL_WSUM, -i * 80)
-            links.new(weight_sum, add_w.inputs[0])
-            links.new(cam_data[i]['weight'], add_w.inputs[1])
-            weight_sum = add_w.outputs['Value']
-
-    # Prevent division by zero
-    safe_sum = nodes.new('ShaderNodeMath')
-    safe_sum.operation = 'MAXIMUM'
-    safe_sum.label = "Safe÷"
-    safe_sum.location = (COL_WSUM + 200, 0)
-    links.new(weight_sum, safe_sum.inputs[0])
-    safe_sum.inputs[1].default_value = 0.001
-
-    # Weighted sum: Σ (w_i / sum) * color_i
-    prev_color = None
-    for cd in cam_data:
-        row_y = cd['row_y']
-
-        # Normalize: w_i / sum
-        div = nodes.new('ShaderNodeMath')
-        div.operation = 'DIVIDE'
-        div.label = f"Norm {cd['name']}"
-        div.location = (COL_WMUL, row_y - 200)
-        links.new(cd['weight'], div.inputs[0])
-        links.new(safe_sum.outputs['Value'], div.inputs[1])
-
-        # Mix with accumulated color
-        if bpy.app.version >= (4, 0, 0):
-            mix = nodes.new('ShaderNodeMix')
-            mix.data_type = 'RGBA'
-            mix.blend_type = 'MIX'
-            mix.clamp_factor = True
-            mix.label = f"Blend {cd['name']}"
-            mix.location = (COL_FINAL, row_y)
-            links.new(div.outputs['Value'], mix.inputs['Factor'])
-            if prev_color is None:
-                mix.inputs[6].default_value = (0, 0, 0, 1)
-            else:
-                links.new(prev_color, mix.inputs[6])
-            links.new(cd['color'], mix.inputs[7])
-            prev_color = mix.outputs[2]
-        else:
-            mix = nodes.new('ShaderNodeMixRGB')
-            mix.blend_type = 'MIX'
-            mix.label = f"Blend {cd['name']}"
-            mix.location = (COL_FINAL, row_y)
-            links.new(div.outputs['Value'], mix.inputs['Fac'])
-            if prev_color is None:
-                mix.inputs['Color1'].default_value = (0, 0, 0, 1)
-            else:
-                links.new(prev_color, mix.inputs['Color1'])
-            links.new(cd['color'], mix.inputs['Color2'])
-            prev_color = mix.outputs['Color']
+    safe_sum = _build_weight_sum_node(nodes, links, cam_data)
+    prev_color = _blend_camera_colors(nodes, links, cam_data, safe_sum)
 
     if prev_color:
         links.new(prev_color, group_out.inputs[0])

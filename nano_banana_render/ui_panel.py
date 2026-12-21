@@ -484,6 +484,14 @@ class GeminiRenderProperties(PropertyGroup):
 
 # ─── Main Panel (like Render settings header in Cycles) ───
 
+def _get_addon_token(context) -> str:
+    """Return the trimmed beta/API token from addon preferences, or empty string."""
+    prefs = context.preferences.addons.get(__package__)
+    if prefs and hasattr(prefs.preferences, 'beta_token'):
+        return prefs.preferences.beta_token.strip()
+    return ""
+
+
 class BananaPTRenderPanel(Panel):
     """Nano Banana main settings — appears under Render Properties when engine is selected"""
     bl_label = "Nano Banana"
@@ -492,128 +500,119 @@ class BananaPTRenderPanel(Panel):
     bl_region_type = 'WINDOW'
     bl_context = "render"
     COMPAT_ENGINES = {'NANO_BANANA'}
-    
+
     @classmethod
     def poll(cls, context):
         return context.engine in cls.COMPAT_ENGINES
-    
+
+    def _draw_credit_cost_hint(self, layout, props):
+        """Draw credit cost or unsupported resolution alert for Nanode users."""
+        res = getattr(props, 'resolution', '1024')
+        cost = get_image_cost(props.ai_model, res)
+        row = layout.row()
+        row.scale_y = 0.7
+        if cost is None:
+            row.alert = True
+            row.label(text=get_unsupported_resolution_message(props.ai_model), icon='ERROR')
+        else:
+            row.label(text=f"Cost: {cost} credits per render")
+
+    def _draw_balance_and_rating(self, layout, props, is_credit_user: bool):
+        """Draw balance row, store button, and post-render rating prompt."""
+        row = layout.row()
+        if props.beta_balance >= 0:
+            label = f"Credits: {props.beta_balance}" if is_credit_user else f"Generations left: {props.beta_balance}"
+            row.label(text=label)
+        else:
+            row.label(text="Account Active" if is_credit_user else "Beta Active", icon='LINKED')
+
+        row.operator(OP_REFRESH_BALANCE, text="", icon='FILE_REFRESH')
+        if is_credit_user:
+            row.operator(OP_GOOGLE_LOGIN, text="", icon='URL')
+            if 0 <= props.beta_balance < 30:
+                row.alert = True
+            row.operator("banana.open_store", text=LABEL_BUY_CREDITS, icon='PLUS')
+
+        if props.last_generation_id > 0 and not props.last_generation_rated:
+            box = layout.box()
+            box.label(text="Rate this result:", icon='QUESTION')
+            rate_row = box.row(align=True)
+            rate_row.operator(OP_RATE_GEN, text="👍 Good").rating = "like"
+            rate_row.operator(OP_RATE_GEN, text="👎 Bad").rating = "dislike"
+
+    @staticmethod
+    def _feedback_bonus_label(is_api_user: bool, is_credit_user: bool) -> str:
+        """Return bonus text for feedback prompts based on account type."""
+        if is_api_user:
+            return ""
+        return "+50 Credits" if is_credit_user else "+50 Gens"
+
+    def _draw_feedback_section(self, layout, props, is_api_user: bool, is_credit_user: bool):
+        """Draw expandable feedback input or feedback toggle button."""
+        bonus_label = self._feedback_bonus_label(is_api_user, is_credit_user)
+
+        if not props.show_feedback:
+            row = layout.row()
+            if props.has_submitted_feedback:
+                row.operator(OP_TOGGLE_FEEDBACK, text="Thanks for your Feedback!", icon='HEART')
+            else:
+                text = f"Leave Feedback ({bonus_label})" if bonus_label else "Leave Feedback"
+                row.operator(OP_TOGGLE_FEEDBACK, text=text, icon='GREASEPENCIL')
+            return
+
+        box = layout.box()
+        if props.has_submitted_feedback:
+            prompt_label = "Leave additional feedback:"
+        elif bonus_label:
+            prompt_label = f"Leave feedback (min. 50 chars) for {bonus_label}!"
+        else:
+            prompt_label = "Leave feedback (min. 50 chars):"
+        box.label(text=prompt_label, icon='INFO')
+        box.prop(props, "feedback_text", text="")
+        row = box.row()
+        row.enabled = len(props.feedback_text.strip()) >= 50
+        row.operator("banana.send_feedback", text="Submit Feedback", icon='CHECKMARK')
+
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
-        
-        scene = context.scene
-        props = scene.gemini_render
-        
-        # Model selector (like Device: CPU/GPU in Cycles)
+
+        props = context.scene.gemini_render
         layout.prop(props, "ai_model")
-        
-        # Credit cost hint for current model
-        prefs = context.preferences.addons.get(__package__)
-        has_token = prefs and hasattr(prefs.preferences, 'beta_token') and prefs.preferences.beta_token.strip()
-        token = prefs.preferences.beta_token.strip() if has_token else ""
+
+        token = _get_addon_token(context)
         is_credit_user = auth_utils.is_nanode_token(token)
         is_api_user = auth_utils.is_google_api_key(token)
-        
+
         if is_credit_user:
-            res = getattr(props, 'resolution', '1024')
-            cost = get_image_cost(props.ai_model, res)
-            row = layout.row()
-            row.scale_y = 0.7
-            if cost is None:
-                row.alert = True
-                row.label(text=get_unsupported_resolution_message(props.ai_model), icon='ERROR')
-            else:
-                row.label(text=f"Cost: {cost} credits per render")
-        
-        if not has_token:
+            self._draw_credit_cost_hint(layout, props)
+
+        if not token:
             row = layout.row()
             row.alert = True
             row.operator(OP_GOOGLE_LOGIN, text=LABEL_LOGIN_GOOGLE, icon='URL')
         else:
             if not is_api_user:
-                # Balance display
-                row = layout.row()
-                if props.beta_balance >= 0:
-                    if is_credit_user:
-                        row.label(text=f"Credits: {props.beta_balance}")
-                    else:
-                        row.label(text=f"Generations left: {props.beta_balance}")
-                else:
-                    if is_credit_user:
-                        row.label(text="Account Active", icon='LINKED')
-                    else:
-                        row.label(text="Beta Active", icon='LINKED')
-                row.operator(OP_REFRESH_BALANCE, text="", icon='FILE_REFRESH')
-                if is_credit_user:
-                    row.operator(OP_GOOGLE_LOGIN, text="", icon='URL')
-                
-                # Buy Credits button for credit users (on the same row)
-                if is_credit_user:
-                    if props.beta_balance >= 0 and props.beta_balance < 30:
-                        row.alert = True
-                    row.operator("banana.open_store", text=LABEL_BUY_CREDITS, icon='PLUS')
-                
-                # ─── Rating buttons (after render) ────────────────
-                if props.last_generation_id > 0 and not props.last_generation_rated:
-                    box = layout.box()
-                    box.label(text="Rate this result:", icon='QUESTION')
-                    row = box.row(align=True)
-                    op_like = row.operator(OP_RATE_GEN, text="👍 Good")
-                    op_like.rating = "like"
-                    op_dislike = row.operator(OP_RATE_GEN, text="👎 Bad")
-                    op_dislike.rating = "dislike"
-            
-            # ─── Feedback section ─────────────────────────────
-            if is_api_user:
-                bonus_label = ""
-            elif is_credit_user:
-                bonus_label = "+50 Credits"
-            else:
-                bonus_label = "+50 Gens"
-            
-            if props.show_feedback:
-                box = layout.box()
-                if props.has_submitted_feedback:
-                    box.label(text="Leave additional feedback:", icon='INFO')
-                else:
-                    if bonus_label:
-                        box.label(text=f"Leave feedback (min. 50 chars) for {bonus_label}!", icon='INFO')
-                    else:
-                        box.label(text="Leave feedback (min. 50 chars):", icon='INFO')
-                box.prop(props, "feedback_text", text="")
-                row = box.row()
-                row.enabled = len(props.feedback_text.strip()) >= 50
-                row.operator("banana.send_feedback", text="Submit Feedback", icon='CHECKMARK')
-            else:
-                row = layout.row()
-                if props.has_submitted_feedback:
-                    row.operator(OP_TOGGLE_FEEDBACK, text="Thanks for your Feedback!", icon='HEART')
-                else:
-                    text = "Leave Feedback (" + bonus_label + ")" if bonus_label else "Leave Feedback"
-                    row.operator(OP_TOGGLE_FEEDBACK, text=text, icon='GREASEPENCIL')
-        
-        # Status (only show during/after render)
+                self._draw_balance_and_rating(layout, props, is_credit_user)
+            self._draw_feedback_section(layout, props, is_api_user, is_credit_user)
+
         if props.status_text and props.status_text != "Ready":
             layout.separator()
             box = layout.box()
-            status_icon = 'TIME' if props.is_rendering else 'INFO'
-            box.label(text=props.status_text, icon=status_icon)
+            box.label(text=props.status_text, icon='TIME' if props.is_rendering else 'INFO')
 
-        # Terms update hold banner (2026-12-16)
         if getattr(props, "terms_hold", False):
             hold_box = layout.box()
             hold_box.alert = True
             hold_box.label(text="Action Required: Updated Terms (2026-12-16)", icon='ERROR')
             hold_box.operator("banana.open_consent", text="Review & Accept Terms", icon='URL')
 
-        # Direct AI Render button (same operator as F12)
         layout.separator()
         render_row = layout.row()
         render_row.scale_y = 1.4
         render_row.operator("banana.ai_render", text="AI Render (F12)", icon='RENDER_STILL')
 
-        # Unobtrusive bottom utility row: Report Render Issue (explicit opt-in)
         report_row = layout.row()
         report_row.scale_y = 0.85
         report_row.operator("banana.report_render_issue", text="Report Render Issue", icon='HELP')
@@ -708,22 +707,51 @@ class BananaPTOmniEngine(Panel):
     def poll(cls, context):
         return context.engine in cls.COMPAT_ENGINES
 
+    def _draw_account_row(self, layout, props, is_nanode: bool, is_personal: bool):
+        """Draw login, Nanode balance controls, or local API notice for Omni."""
+        if not is_nanode and not is_personal:
+            row = layout.row()
+            row.alert = True
+            row.operator(OP_GOOGLE_LOGIN, text=LABEL_LOGIN_GOOGLE, icon='URL')
+            return
+        if not is_nanode:
+            layout.label(text="Advanced local mode", icon='LINKED')
+            return
+        row = layout.row(align=True)
+        if props.beta_balance >= 0:
+            row.label(text=f"Credits: {props.beta_balance}")
+        else:
+            row.label(text="Nanode Account", icon='LINKED')
+        row.operator(OP_REFRESH_BALANCE, text="", icon='FILE_REFRESH')
+        row.operator(OP_GOOGLE_LOGIN, text="", icon='URL')
+        row.operator("banana.open_store", text=LABEL_BUY_CREDITS, icon='PLUS')
+
+    def _draw_status_box(self, layout, omni_status: str):
+        """Draw the latest Omni job status box if non-empty."""
+        if not omni_status:
+            return
+        layout.separator()
+        status = layout.box()
+        status_value = omni_status.lower()
+        if "failed" in status_value:
+            status_icon = 'ERROR'
+        elif "ready" in status_value:
+            status_icon = 'CHECKMARK'
+        else:
+            status_icon = 'TIME'
+        status.label(text=omni_status, icon=status_icon)
+
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
 
         props = context.scene.gemini_render
-        prefs = context.preferences.addons.get(__package__)
-        token = ""
-        if prefs and hasattr(prefs.preferences, 'beta_token'):
-            token = prefs.preferences.beta_token.strip()
-
+        token = _get_addon_token(context)
         is_nanode = auth_utils.is_nanode_token(token)
         is_personal = auth_utils.is_google_api_key(token)
         task = 'edit' if props.omni_input_mode == 'VIDEO_EDIT' else 'image_to_video'
-        duration = props.omni_duration or '10'
-        cost = get_omni_cost(task, duration)
+        cost = get_omni_cost(task, props.omni_duration or '10')
 
         layout.prop(props, "omni_model")
         row = layout.row()
@@ -733,21 +761,7 @@ class BananaPTOmniEngine(Panel):
         else:
             row.label(text=f"Cost: {cost} credits per video")
 
-        if not is_nanode and not is_personal:
-            row = layout.row()
-            row.alert = True
-            row.operator(OP_GOOGLE_LOGIN, text=LABEL_LOGIN_GOOGLE, icon='URL')
-        elif is_nanode:
-            row = layout.row(align=True)
-            if props.beta_balance >= 0:
-                row.label(text=f"Credits: {props.beta_balance}")
-            else:
-                row.label(text="Nanode Account", icon='LINKED')
-            row.operator(OP_REFRESH_BALANCE, text="", icon='FILE_REFRESH')
-            row.operator(OP_GOOGLE_LOGIN, text="", icon='URL')
-            row.operator("banana.open_store", text=LABEL_BUY_CREDITS, icon='PLUS')
-        else:
-            layout.label(text="Advanced local mode", icon='LINKED')
+        self._draw_account_row(layout, props, is_nanode, is_personal)
 
         action = layout.row()
         action.scale_y = 1.25
@@ -758,17 +772,7 @@ class BananaPTOmniEngine(Panel):
         warning.alert = True
         warning.label(text="Do not use Blender Render Animation", icon='ERROR')
 
-        if props.omni_status:
-            layout.separator()
-            status = layout.box()
-            status_value = props.omni_status.lower()
-            if "failed" in status_value:
-                status_icon = 'ERROR'
-            elif "ready" in status_value:
-                status_icon = 'CHECKMARK'
-            else:
-                status_icon = 'TIME'
-            status.label(text=props.omni_status, icon=status_icon)
+        self._draw_status_box(layout, props.omni_status)
 
 
 class BananaPTOmniPrompt(Panel):
@@ -1100,28 +1104,31 @@ def on_cam_settings_change(self, context):
     except Exception as e:
         print(f"[TEX] Camera settings update failed: {e}")
 
+def _find_first_view3d_space(context):
+    """Find and return the first (area, space) pair for a VIEW_3D area."""
+    for area in context.screen.areas:
+        if area.type != 'VIEW_3D':
+            continue
+        for space in area.spaces:
+            if space.type == 'VIEW_3D':
+                return area, space
+    return None, None
+
+
 def toggle_mist_preview(self, context):
     """Toggle mist preview in 3D viewport."""
     try:
         update_mist_settings(self, context)
-        
-        for area in context.screen.areas:
-            if area.type == 'VIEW_3D':
-                for space in area.spaces:
-                    if space.type == 'VIEW_3D':
-                        if self.mist_preview:
-                            space.shading.type = 'MATERIAL'
-                            if hasattr(space.shading, 'render_pass'):
-                                space.shading.render_pass = 'MIST'
-                        else:
-                            if hasattr(space.shading, 'render_pass'):
-                                space.shading.render_pass = 'COMBINED'
-                            space.shading.type = 'MATERIAL'
-                        area.tag_redraw()
-                        return
-        
+        area, space = _find_first_view3d_space(context)
+        if not space:
+            return
+        space.shading.type = 'MATERIAL'
+        if hasattr(space.shading, 'render_pass'):
+            space.shading.render_pass = 'MIST' if self.mist_preview else 'COMBINED'
+        area.tag_redraw()
     except Exception as e:
         print(f"[GEMINI] Failed to toggle mist preview: {e}")
+
 
 def on_tex_render_mode_change(self, context):
     """Handle texture render mode change — switch off mist preview if not mist."""
@@ -1131,36 +1138,34 @@ def on_tex_render_mode_change(self, context):
     except AttributeError:
         pass
 
+
+def _apply_viewport_render_mode(space, props, context):
+    """Configure VIEW_3D shading for DEPTH (mist) or EEVEE preview."""
+    space.shading.type = 'MATERIAL'
+    if props.render_mode == 'DEPTH':
+        if hasattr(space.shading, 'render_pass'):
+            space.shading.render_pass = 'MIST'
+        if hasattr(space.shading, 'use_scene_world'):
+            space.shading.use_scene_world = True
+        update_mist_settings(props, context)
+        return
+    if hasattr(space.shading, 'render_pass'):
+        space.shading.render_pass = 'COMBINED'
+    if hasattr(space.shading, 'use_scene_lights'):
+        space.shading.use_scene_lights = True
+
+
 def on_render_mode_change(self, context):
     """Handle render mode change — switch viewport to match mode."""
     try:
-        # Disable mist preview if switching to EEVEE
         if self.render_mode == 'EEVEE' and self.mist_preview:
             self.mist_preview = False
-        
-        # Auto-switch viewport shading to match render mode
-        for area in context.screen.areas:
-            if area.type == 'VIEW_3D':
-                for space in area.spaces:
-                    if space.type == 'VIEW_3D':
-                        if self.render_mode == 'DEPTH':
-                            # Switch to Material mode with Mist pass
-                            space.shading.type = 'MATERIAL'
-                            if hasattr(space.shading, 'render_pass'):
-                                space.shading.render_pass = 'MIST'
-                            if hasattr(space.shading, 'use_scene_world'):
-                                space.shading.use_scene_world = True
-                            # Update mist settings so the preview is accurate
-                            update_mist_settings(self, context)
-                        else:
-                            # Switch to Material Preview (EEVEE-like)
-                            space.shading.type = 'MATERIAL'
-                            if hasattr(space.shading, 'render_pass'):
-                                space.shading.render_pass = 'COMBINED'
-                            if hasattr(space.shading, 'use_scene_lights'):
-                                space.shading.use_scene_lights = True
-                        area.tag_redraw()
-                        return
+
+        area, space = _find_first_view3d_space(context)
+        if not space:
+            return
+        _apply_viewport_render_mode(space, self, context)
+        area.tag_redraw()
     except Exception as e:
         print(f"[NANO BANANA] Render mode change error: {e}")
 
@@ -1227,49 +1232,8 @@ class BananaPTTexturingNpanel(Panel):
                 context.active_object.type == 'MESH' and
                 context.mode == 'OBJECT')
 
-    def draw(self, context):
-        layout = self.layout
-        scene = context.scene
-        props = scene.gemini_render
-        obj = context.active_object
-
-        # ── Auth ──
-        prefs = context.preferences.addons.get(__package__)
-        has_token = (prefs and hasattr(prefs.preferences, 'beta_token')
-                     and prefs.preferences.beta_token.strip())
-        token = prefs.preferences.beta_token.strip() if has_token else ""
-        is_direct_api = auth_utils.is_google_api_key(token)
-        is_credit_user = auth_utils.is_nanode_token(token)
-
-        if not has_token:
-            box = layout.box()
-            box.alert = True
-            box.label(text="No API key!", icon='ERROR')
-            box.operator(OP_GOOGLE_LOGIN, text=LABEL_LOGIN_GOOGLE, icon='URL')
-            return
-
-        # ── Object info ──
-        row = layout.row()
-        row.label(text=f"Object: {obj.name}", icon='OBJECT_DATA')
-
-        layout.separator()
-
-        # ── Generation Settings (Model & Resolution) ──
-        gen_box = layout.box()
-        gen_box.prop(props, "ai_model")
-        gen_box.prop(props, "tex_resolution")
-        # Warning about projection vs texture resolution
-        warn_row = gen_box.row()
-        warn_row.scale_y = 0.65
-        warn_row.label(text="Per-view projection size, not final texture resolution", icon='INFO')
-
-        layout.separator()
-
-        # ── Prompt ──
-        layout.label(text="Texture Description:", icon='TEXT')
-        layout.prop(props, "tex_prompt", text="")
-
-        # ── Style Reference Image ──
+    def _draw_tex_style_reference(self, layout, props):
+        """Draw the style reference picker box for AI Texturing."""
         ref_box = layout.box()
         ref_box.label(text="Style Reference:", icon='IMAGE_DATA')
         row = ref_box.row(align=True)
@@ -1279,169 +1243,189 @@ class BananaPTTexturingNpanel(Panel):
             row.operator("banana.clear_tex_reference", text="", icon='X')
             ref_box.label(text=f"✓ {props.tex_reference_image.name}", icon='CHECKMARK')
 
-        # ── Balance & Credits ──
+    def _draw_tex_feedback(self, layout, props):
+        """Draw expandable feedback section in AI Texturing panel."""
+        if not hasattr(props, 'show_feedback'):
+            return
+        if not props.show_feedback:
+            row = layout.row()
+            if props.has_submitted_feedback:
+                row.operator(OP_TOGGLE_FEEDBACK, text="Thanks for your Feedback!", icon='CHECKMARK')
+            else:
+                row.operator(OP_TOGGLE_FEEDBACK, text="Leave Feedback (+50 Credits)", icon='OUTLINER_OB_LIGHT')
+            return
+
+        fb_box = layout.box()
+        label = (
+            "Leave additional feedback:"
+            if props.has_submitted_feedback
+            else "Feedback (50+ chars) for +50 generations!"
+        )
+        fb_box.label(text=label, icon='INFO')
+        fb_box.prop(props, "feedback_text", text="")
+        row = fb_box.row()
+        row.enabled = len(props.feedback_text.strip()) >= 50
+        row.operator("banana.send_feedback", text="Submit Feedback", icon='CHECKMARK')
+
+    def _draw_tex_account_extras(self, layout, props, is_credit_user: bool):
+        """Draw credits, rating, and feedback boxes for AI Texturing."""
         if is_credit_user:
             box = layout.box()
             row = box.row(align=True)
-            if props.beta_balance >= 0:
-                row.label(text=f"Credits: {props.beta_balance}")
-            else:
-                row.label(text="Credits: ...")
+            balance_text = f"Credits: {props.beta_balance}" if props.beta_balance >= 0 else "Credits: ..."
+            row.label(text=balance_text)
             row.operator(OP_REFRESH_BALANCE, text="", icon='FILE_REFRESH')
             op = row.operator("wm.url_open", text=LABEL_BUY_CREDITS, icon='PLUS')
             op.url = "https://nanode.tech/pricing/"
 
-        # ── Rating ──
         if props.last_generation_id > 0 and not props.last_generation_rated:
             rate_box = layout.box()
             rate_box.label(text="Rate this result:", icon='QUESTION')
             rate_box.row(align=True).operator(OP_RATE_GEN, text="👍 Good").rating = "like"
             rate_box.row(align=True).operator(OP_RATE_GEN, text="👎 Bad").rating = "dislike"
 
-        # ── Feedback ──
-        if hasattr(props, 'show_feedback'):
-            if props.show_feedback:
-                fb_box = layout.box()
-                if props.has_submitted_feedback:
-                    fb_box.label(text="Leave additional feedback:", icon='INFO')
-                else:
-                    fb_box.label(text="Feedback (50+ chars) for +50 generations!", icon='INFO')
-                fb_box.prop(props, "feedback_text", text="")
-                row = fb_box.row()
-                row.enabled = len(props.feedback_text.strip()) >= 50
-                row.operator("banana.send_feedback", text="Submit Feedback", icon='CHECKMARK')
-            else:
-                row = layout.row()
-                if props.has_submitted_feedback:
-                    row.operator(OP_TOGGLE_FEEDBACK, text="Thanks for your Feedback!", icon='CHECKMARK')
-                else:
-                    row.operator(OP_TOGGLE_FEEDBACK, text="Leave Feedback (+50 Credits)", icon='OUTLINER_OB_LIGHT')
+        self._draw_tex_feedback(layout, props)
 
-        layout.separator()
+    def _draw_tex_camera_previews(self, cam_box):
+        """Draw 3-column preview buttons for existing texture projection cameras."""
+        cam_box.separator()
+        cam_box.label(text="Preview:", icon='RESTRICT_VIEW_OFF')
+        prefix = "nb_tex_cam_"
+        view_names = sorted(
+            o.name[len(prefix):]
+            for o in bpy.data.objects
+            if o.name.startswith(prefix)
+        )
+        for i in range(0, len(view_names), 3):
+            row = cam_box.row(align=True)
+            for name in view_names[i:i + 3]:
+                op = row.operator("banana.preview_tex_camera", text=name)
+                op.camera_name = name
 
-        # ═══════════════ Camera Setup ═══════════════
+    def _draw_tex_camera_setup(self, layout, props):
+        """Draw collapsible camera setup section for AI Texturing."""
         cam_box = layout.box()
-        cam_head = cam_box.row()
         icon = 'TRIA_DOWN' if props.tex_ui_show_cam_setup else 'TRIA_RIGHT'
-        cam_head.prop(props, "tex_ui_show_cam_setup", icon=icon, text="Camera Setup", emboss=False)
+        cam_box.row().prop(props, "tex_ui_show_cam_setup", icon=icon, text="Camera Setup", emboss=False)
+        if not props.tex_ui_show_cam_setup:
+            return
 
-        if props.tex_ui_show_cam_setup:
-            cam_box.separator()
-            cam_box.prop(props, "tex_camera_preset", text="Layout")
-    
-            row = cam_box.row(align=True)
-            row.prop(props, "tex_include_top", text="Top", toggle=True)
-            row.prop(props, "tex_include_bottom", text="Bottom", toggle=True)
-    
-            # Camera distance + ortho scale
-            col = cam_box.column(align=True)
-            col.prop(props, "tex_cam_distance", text="Distance")
-            col.prop(props, "tex_cam_ortho_scale", text="Ortho Scale")
-    
-            # Init / Update camera buttons
-            from . import texture_pipeline as _pipe
-            num_cams = len(_pipe.generate_camera_views(
-                props.tex_camera_preset,
-                props.tex_include_top,
-                props.tex_include_bottom,
-            ))
-            has_cams = any(
-                o.name.startswith("nb_tex_cam_") for o in bpy.data.objects
-            )
-    
-            row = cam_box.row(align=True)
-            row.scale_y = 1.3
-            btn_text = (f"Re-Init ({num_cams})"
-                        if has_cams else f"Init Cameras ({num_cams})")
-            row.operator("banana.init_tex_cameras", text=btn_text,
-                         icon='OUTLINER_OB_CAMERA')
-            if has_cams:
-                row.operator("banana.update_tex_cameras", text="",
-                             icon='FILE_REFRESH')
-    
-            # ── Camera preview buttons (scan existing cameras) ──
-            if has_cams:
-                cam_box.separator()
-                cam_box.label(text="Preview:", icon='RESTRICT_VIEW_OFF')
-    
-                prefix = "nb_tex_cam_"
-                view_names = sorted(
-                    o.name[len(prefix):]
-                    for o in bpy.data.objects
-                    if o.name.startswith(prefix)
-                )
-    
-                # 3 buttons per row
-                for i in range(0, len(view_names), 3):
-                    row = cam_box.row(align=True)
-                    for name in view_names[i:i+3]:
-                        op = row.operator("banana.preview_tex_camera",
-                                         text=name)
-                        op.camera_name = name
+        cam_box.separator()
+        cam_box.prop(props, "tex_camera_preset", text="Layout")
 
-        layout.separator()
+        row = cam_box.row(align=True)
+        row.prop(props, "tex_include_top", text="Top", toggle=True)
+        row.prop(props, "tex_include_bottom", text="Bottom", toggle=True)
 
-        # ═══════════════ Render Mode ═══════════════
-        layout.prop(props, "tex_render_mode", text="Render Type")
+        col = cam_box.column(align=True)
+        col.prop(props, "tex_cam_distance", text="Distance")
+        col.prop(props, "tex_cam_ortho_scale", text="Ortho Scale")
 
-        layout.separator()
-
-        # ═══════════════ Depth / Mist Settings ═══════════════
-        if props.tex_render_mode == 'MIST':
-            depth_box = layout.box()
-            depth_head = depth_box.row()
-            icon = 'TRIA_DOWN' if props.tex_ui_show_depth_setup else 'TRIA_RIGHT'
-            depth_head.prop(props, "tex_ui_show_depth_setup", icon=icon, text="Depth Settings (Mist Pass)", emboss=False)
-            
-            if props.tex_ui_show_depth_setup:
-                depth_box.separator()
-                col = depth_box.column(align=True)
-                col.prop(props, "tex_depth_start", text="Start")
-                col.prop(props, "tex_depth_depth", text="Depth")
-                col.prop(props, "mist_falloff", text="Falloff")
-    
-                # Preview mist toggle
-                row = depth_box.row()
-                row.prop(props, "mist_preview", toggle=True, icon='HIDE_OFF')
-
-            layout.separator()
-
-        # ═══════════════ Generation ═══════════════
+        from . import texture_pipeline as _pipe
+        num_cams = len(_pipe.generate_camera_views(
+            props.tex_camera_preset,
+            props.tex_include_top,
+            props.tex_include_bottom,
+        ))
         has_cams = any(o.name.startswith("nb_tex_cam_") for o in bpy.data.objects)
+
+        row = cam_box.row(align=True)
+        row.scale_y = 1.3
+        btn_text = f"Re-Init ({num_cams})" if has_cams else f"Init Cameras ({num_cams})"
+        row.operator("banana.init_tex_cameras", text=btn_text, icon='OUTLINER_OB_CAMERA')
         if has_cams:
-            # Draft button
-            col = layout.column()
-            col.scale_y = 1.4
-            col.enabled = not props.tex_is_processing
-            col.operator("banana.texture_draft",
-                         text="Generate Texture", icon='BRUSH_DATA')
+            row.operator("banana.update_tex_cameras", text="", icon='FILE_REFRESH')
+            self._draw_tex_camera_previews(cam_box)
 
-            # Cost hint
-            if not is_direct_api:
-                draft_cost = _get_cost_per_request_ui(props)
-                sub = layout.row()
-                sub.scale_y = 0.7
-                if draft_cost <= 0:
-                    sub.alert = True
-                    sub.label(text=get_unsupported_resolution_message(props.ai_model), icon='ERROR')
-                else:
-                    sub.label(text=f"{draft_cost} credits (1 request)")
-        else:
-            layout.label(text="Init cameras to start generation", icon='INFO')
-
+    def _draw_tex_depth_settings(self, layout, props):
+        """Draw collapsible Mist depth settings when MIST render mode is active."""
+        if props.tex_render_mode != 'MIST':
+            return
+        depth_box = layout.box()
+        icon = 'TRIA_DOWN' if props.tex_ui_show_depth_setup else 'TRIA_RIGHT'
+        depth_box.row().prop(props, "tex_ui_show_depth_setup", icon=icon, text="Depth Settings (Mist Pass)", emboss=False)
+        if props.tex_ui_show_depth_setup:
+            depth_box.separator()
+            col = depth_box.column(align=True)
+            col.prop(props, "tex_depth_start", text="Start")
+            col.prop(props, "tex_depth_depth", text="Depth")
+            col.prop(props, "mist_falloff", text="Falloff")
+            depth_box.row().prop(props, "mist_preview", toggle=True, icon='HIDE_OFF')
         layout.separator()
 
-        # Cleanup
-        if has_cams:
-            row = layout.row()
-            row.operator("banana.cleanup_tex", text="Cleanup", icon='TRASH')
+    def _draw_tex_generation_section(self, layout, props, is_direct_api: bool):
+        """Draw Generate Texture button, cost hint, and Cleanup button."""
+        has_cams = any(o.name.startswith("nb_tex_cam_") for o in bpy.data.objects)
+        if not has_cams:
+            layout.label(text="Init cameras to start generation", icon='INFO')
+            layout.separator()
+            return
 
-        # ── Status bar ──
+        col = layout.column()
+        col.scale_y = 1.4
+        col.enabled = not props.tex_is_processing
+        col.operator("banana.texture_draft", text="Generate Texture", icon='BRUSH_DATA')
+
+        if not is_direct_api:
+            draft_cost = _get_cost_per_request_ui(props)
+            sub = layout.row()
+            sub.scale_y = 0.7
+            if draft_cost <= 0:
+                sub.alert = True
+                sub.label(text=get_unsupported_resolution_message(props.ai_model), icon='ERROR')
+            else:
+                sub.label(text=f"{draft_cost} credits (1 request)")
+
+        layout.separator()
+        layout.row().operator("banana.cleanup_tex", text="Cleanup", icon='TRASH')
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.gemini_render
+        obj = context.active_object
+
+        token = _get_addon_token(context)
+        if not token:
+            box = layout.box()
+            box.alert = True
+            box.label(text="No API key!", icon='ERROR')
+            box.operator(OP_GOOGLE_LOGIN, text=LABEL_LOGIN_GOOGLE, icon='URL')
+            return
+
+        is_direct_api = auth_utils.is_google_api_key(token)
+        is_credit_user = auth_utils.is_nanode_token(token)
+
+        layout.row().label(text=f"Object: {obj.name}", icon='OBJECT_DATA')
+        layout.separator()
+
+        gen_box = layout.box()
+        gen_box.prop(props, "ai_model")
+        gen_box.prop(props, "tex_resolution")
+        warn_row = gen_box.row()
+        warn_row.scale_y = 0.65
+        warn_row.label(text="Per-view projection size, not final texture resolution", icon='INFO')
+
+        layout.separator()
+        layout.label(text="Texture Description:", icon='TEXT')
+        layout.prop(props, "tex_prompt", text="")
+
+        self._draw_tex_style_reference(layout, props)
+        self._draw_tex_account_extras(layout, props, is_credit_user)
+
+        layout.separator()
+        self._draw_tex_camera_setup(layout, props)
+
+        layout.separator()
+        layout.prop(props, "tex_render_mode", text="Render Type")
+        layout.separator()
+
+        self._draw_tex_depth_settings(layout, props)
+        self._draw_tex_generation_section(layout, props, is_direct_api)
+
         if props.tex_status:
             layout.separator()
             box = layout.box()
-            icon = 'TIME' if props.tex_is_processing else 'INFO'
-            box.label(text=props.tex_status, icon=icon)
+            box.label(text=props.tex_status, icon='TIME' if props.tex_is_processing else 'INFO')
 
 
 def _get_cost_per_request_ui(props) -> int:

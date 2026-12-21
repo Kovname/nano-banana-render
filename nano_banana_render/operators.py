@@ -269,6 +269,118 @@ class GeminiOTOpenConsole(Operator):
             return {'CANCELLED'}
 
 
+def _try_reload_packed_history_image(candidate, image_name: str):
+    """Attempt to restore image pixel data from packed image data."""
+    if not candidate.packed_file:
+        return None
+    try:
+        import tempfile
+        reload_dir = os.path.join(tempfile.gettempdir(), "nano_banana_reload")
+        os.makedirs(reload_dir, exist_ok=True)
+        reload_path = os.path.join(reload_dir, f"{image_name}.png")
+        candidate.unpack(method='WRITE_LOCAL')
+        candidate.filepath = reload_path
+        candidate.reload()
+        if candidate.has_data:
+            candidate.pack()
+            print(f"[GEMINI] Reloaded from packed data: {candidate.name}")
+            return candidate
+    except Exception as e:
+        print(f"[GEMINI] Packed reload failed: {e}")
+    return None
+
+
+def _try_reload_permanent_history_image(candidate, image_name: str):
+    """Attempt to reload history image from the permanent history temp folder."""
+    import tempfile
+    perm_path = os.path.join(tempfile.gettempdir(), "nano_banana_history", f"{image_name}.png")
+    if not os.path.exists(perm_path):
+        print(f"[GEMINI] No permanent file at: {perm_path}")
+        return None
+    try:
+        bpy.data.images.remove(candidate)
+        image = bpy.data.images.load(perm_path)
+        image.name = image_name
+        image.pack()
+        image.use_fake_user = True
+        print(f"[GEMINI] Reloaded from permanent file: {perm_path}")
+        return image
+    except Exception as e:
+        print(f"[GEMINI] Permanent file reload failed: {e}")
+        return None
+
+
+def _resolve_history_image(image_name: str):
+    """Find or reload a render history image by name."""
+    if not (image_name and image_name in bpy.data.images):
+        print(f"[GEMINI] Image not found in bpy.data.images: {image_name}")
+        return None
+    try:
+        candidate = bpy.data.images[image_name]
+        if candidate.has_data:
+            print(f"[GEMINI] Found image: {candidate.name}")
+            return candidate
+        print(f"[GEMINI] Image has no data, attempting reload: {image_name}")
+        return (
+            _try_reload_packed_history_image(candidate, image_name)
+            or _try_reload_permanent_history_image(candidate, image_name)
+        )
+    except Exception as e:
+        print(f"[GEMINI] Error accessing image: {e}")
+        return None
+
+
+def _set_area_image_editor_image(area, image) -> bool:
+    """Assign an image to the first IMAGE_EDITOR space in an area."""
+    for space in area.spaces:
+        if space.type == 'IMAGE_EDITOR':
+            space.image = image
+            area.tag_redraw()
+            return True
+    return False
+
+
+def _open_image_in_new_window(image) -> bool:
+    """Open a new Blender window, convert a non-editor area to Image Editor, and display image."""
+    bpy.ops.wm.window_new()
+    new_window = bpy.context.window_manager.windows[-1]
+    for area in new_window.screen.areas:
+        if area.type != 'IMAGE_EDITOR':
+            area.type = 'IMAGE_EDITOR'
+            return _set_area_image_editor_image(area, image)
+    return False
+
+
+def _open_image_in_existing_editor(screen, image) -> bool:
+    """Display image in the first existing Image Editor area on screen."""
+    for area in screen.areas:
+        if area.type == 'IMAGE_EDITOR' and _set_area_image_editor_image(area, image):
+            return True
+    return False
+
+
+def _open_image_in_safe_area(screen, image) -> bool:
+    """Convert a safe utility area to Image Editor and display image."""
+    safe_areas = {'TEXT_EDITOR', 'CONSOLE', 'INFO', 'FILE_BROWSER'}
+    for area in screen.areas:
+        if area.type in safe_areas:
+            area.type = 'IMAGE_EDITOR'
+            if _set_area_image_editor_image(area, image):
+                return True
+    return False
+
+
+def _display_history_image_main_thread(screen, image):
+    """Display a history image in a new window or fallback to an existing Image Editor."""
+    try:
+        try:
+            _open_image_in_new_window(image)
+        except Exception:
+            _open_image_in_existing_editor(screen, image)
+    except Exception:
+        pass
+
+
 class GeminiOTLoadHistory(Operator):
     """Load render result from history"""
     bl_idname = "gemini.load_history"
@@ -285,101 +397,25 @@ class GeminiOTLoadHistory(Operator):
     def execute(self, context):
         try:
             props = context.scene.gemini_render
-            
+
             if self.history_index < 0 or self.history_index >= len(props.render_history):
                 self.report({'ERROR'}, MSG_INVALID_HISTORY)
                 return {'CANCELLED'}
-            
+
             history_item = props.render_history[self.history_index]
             print(f"[GEMINI] Loading history item #{self.history_index}: {history_item.image_name}")
-            
-            # Try to find the AI_Result image
-            image = None
-            if history_item.image_name and history_item.image_name in bpy.data.images:
-                try:
-                    candidate = bpy.data.images[history_item.image_name]
-                    if candidate.has_data:
-                        image = candidate
-                        print(f"[GEMINI] Found image: {image.name}")
-                    else:
-                        # Image exists but has no data — try to reload it
-                        print(f"[GEMINI] Image has no data, attempting reload: {history_item.image_name}")
-                        
-                        # Method 1: If packed, unpack and repack to force data reload
-                        if candidate.packed_file:
-                            try:
-                                import tempfile
-                                import os
-                                reload_dir = os.path.join(tempfile.gettempdir(), "nano_banana_reload")
-                                os.makedirs(reload_dir, exist_ok=True)
-                                reload_path = os.path.join(reload_dir, f"{history_item.image_name}.png")
-                                candidate.unpack(method='WRITE_LOCAL')
-                                candidate.filepath = reload_path
-                                candidate.reload()
-                                if candidate.has_data:
-                                    candidate.pack()
-                                    image = candidate
-                                    print(f"[GEMINI] Reloaded from packed data: {image.name}")
-                            except Exception as e:
-                                print(f"[GEMINI] Packed reload failed: {e}")
-                        
-                        # Method 2: Try loading from permanent history folder
-                        if not image:
-                            import tempfile
-                            import os
-                            perm_path = os.path.join(tempfile.gettempdir(), "nano_banana_history", f"{history_item.image_name}.png")
-                            if os.path.exists(perm_path):
-                                try:
-                                    bpy.data.images.remove(candidate)
-                                    image = bpy.data.images.load(perm_path)
-                                    image.name = history_item.image_name
-                                    image.pack()
-                                    image.use_fake_user = True
-                                    print(f"[GEMINI] Reloaded from permanent file: {perm_path}")
-                                except Exception as e:
-                                    print(f"[GEMINI] Permanent file reload failed: {e}")
-                            else:
-                                print(f"[GEMINI] No permanent file at: {perm_path}")
-                except Exception as e:
-                    print(f"[GEMINI] Error accessing image: {e}")
-            else:
-                print(f"[GEMINI] Image not found in bpy.data.images: {history_item.image_name}")
-            
-            if image:
-                from .threading_utils import execute_in_main_thread
-                
-                def _load_from_history():
-                    try:
-                        try:
-                            bpy.ops.wm.window_new()
-                            new_window = bpy.context.window_manager.windows[-1]
-                            for area in new_window.screen.areas:
-                                if area.type != 'IMAGE_EDITOR':
-                                    area.type = 'IMAGE_EDITOR'
-                                    for space in area.spaces:
-                                        if space.type == 'IMAGE_EDITOR':
-                                            space.image = image
-                                            area.tag_redraw()
-                                            return
-                                    break
-                        except Exception:
-                            for area in context.screen.areas:
-                                if area.type == 'IMAGE_EDITOR':
-                                    for space in area.spaces:
-                                        if space.type == 'IMAGE_EDITOR':
-                                            space.image = image
-                                            area.tag_redraw()
-                                            return
-                    except Exception:
-                        pass
-                
-                execute_in_main_thread(_load_from_history)
-                self.report({'INFO'}, f"Opened: {image.name}")
-                return {'FINISHED'}
-            else:
+
+            image = _resolve_history_image(history_item.image_name)
+            if not image:
                 self.report({'WARNING'}, "History image not found")
                 return {'CANCELLED'}
-                
+
+            from .threading_utils import execute_in_main_thread
+            screen = context.screen
+            execute_in_main_thread(lambda: _display_history_image_main_thread(screen, image))
+            self.report({'INFO'}, f"Opened: {image.name}")
+            return {'FINISHED'}
+
         except Exception as e:
             self.report({'ERROR'}, f"Failed to load history: {str(e)}")
             return {'CANCELLED'}
@@ -620,6 +656,31 @@ class GeminiOTUseHistoryBoth(Operator):
             return {'CANCELLED'}
 
 
+def _get_loaded_image_by_name(image_name: str):
+    """Return a bpy.data.images entry by name if it exists and has pixel data."""
+    if not (image_name and image_name in bpy.data.images):
+        return None
+    try:
+        candidate = bpy.data.images[image_name]
+        return candidate if candidate.has_data else None
+    except Exception:
+        return None
+
+
+def _open_image_anywhere(image) -> bool:
+    """Open image in a new window, existing Image Editor, or safe utility area."""
+    try:
+        if _open_image_in_new_window(image):
+            return True
+    except Exception:
+        screen = bpy.context.screen
+        return (
+            _open_image_in_existing_editor(screen, image)
+            or _open_image_in_safe_area(screen, image)
+        )
+    return False
+
+
 class GeminiOTOpenHistoryImage(Operator):
     """Open history image in full size"""
     bl_idname = "gemini.open_history_image"
@@ -636,71 +697,25 @@ class GeminiOTOpenHistoryImage(Operator):
     def execute(self, context):
         try:
             props = context.scene.gemini_render
-            
+
             if self.history_index < 0 or self.history_index >= len(props.render_history):
                 self.report({'ERROR'}, MSG_INVALID_HISTORY)
                 return {'CANCELLED'}
-            
+
             history_item = props.render_history[self.history_index]
-            
-            # Get the main AI_Result image
-            image_to_open = None
-            if history_item.image_name and history_item.image_name in bpy.data.images:
-                try:
-                    candidate = bpy.data.images[history_item.image_name]
-                    if candidate.has_data:
-                        image_to_open = candidate
-                except Exception:
-                    pass
-            
+            image_to_open = _get_loaded_image_by_name(history_item.image_name)
             if not image_to_open:
                 self.report({'ERROR'}, "AI Result image not found")
                 return {'CANCELLED'}
+
             print(f"🖼️ [GEMINI] Using original AI_Result image directly: {image_to_open.name}")
-            duplicate_image = image_to_open
-            
-            # Try to open in new window or existing Image Editor
-            try:
-                bpy.ops.wm.window_new()
-                new_window = bpy.context.window_manager.windows[-1]
-                
-                for area in new_window.screen.areas:
-                    if area.type != 'IMAGE_EDITOR':
-                        area.type = 'IMAGE_EDITOR'
-                        for space in area.spaces:
-                            if space.type == 'IMAGE_EDITOR':
-                                space.image = duplicate_image
-                                area.tag_redraw()
-                                self.report({'INFO'}, f"Opened: {duplicate_image.name}")
-                                return {'FINISHED'}
-                        break
-                
-            except Exception:
-                # Fallback: Find existing Image Editor
-                for area in bpy.context.screen.areas:
-                    if area.type == 'IMAGE_EDITOR':
-                        for space in area.spaces:
-                            if space.type == 'IMAGE_EDITOR':
-                                space.image = duplicate_image
-                                area.tag_redraw()
-                                self.report({'INFO'}, f"Opened: {duplicate_image.name}")
-                                return {'FINISHED'}
-                
-                # Last resort: Convert safe area to Image Editor
-                SAFE_AREAS = ['TEXT_EDITOR', 'CONSOLE', 'INFO', 'FILE_BROWSER']
-                for area in bpy.context.screen.areas:
-                    if area.type in SAFE_AREAS:
-                        area.type = 'IMAGE_EDITOR'
-                        for space in area.spaces:
-                            if space.type == 'IMAGE_EDITOR':
-                                space.image = duplicate_image
-                                area.tag_redraw()
-                                self.report({'INFO'}, f"Opened: {duplicate_image.name}")
-                                return {'FINISHED'}
-                
-                self.report({'WARNING'}, "Could not find suitable area to display image")
-                return {'CANCELLED'}
-                
+            if _open_image_anywhere(image_to_open):
+                self.report({'INFO'}, f"Opened: {image_to_open.name}")
+                return {'FINISHED'}
+
+            self.report({'WARNING'}, "Could not find suitable area to display image")
+            return {'CANCELLED'}
+
         except Exception as e:
             self.report({'ERROR'}, f"Failed to open image: {str(e)}")
             return {'CANCELLED'}
@@ -895,6 +910,92 @@ class BananaOTToggleFeedback(Operator):
         return {'FINISHED'}
 
 
+def _redraw_all_blender_areas():
+    """Tag all Blender UI areas across open windows for redraw."""
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            area.tag_redraw()
+
+
+def _sync_consent_eu_format(prefs, share_data: bool):
+    """Update eu_format preference while guarding against recursive consent sync."""
+    import sys
+    pkg = sys.modules.get(__package__)
+    if not (prefs and hasattr(prefs.preferences, "eu_format") and pkg is not None):
+        return
+    prev = getattr(pkg, "_SYNCING_CONSENT", False)
+    pkg._SYNCING_CONSENT = True
+    try:
+        prefs.preferences.eu_format = share_data
+    finally:
+        pkg._SYNCING_CONSENT = prev
+
+
+def _apply_google_login_credentials(
+    api_key: str,
+    email: str,
+    name: str,
+    balance: int,
+    share_data: bool,
+    terms_ok: bool,
+):
+    """Persist Google login credentials and refresh Blender UI on the main thread."""
+    try:
+        prefs = bpy.context.preferences.addons.get(__package__)
+        if prefs and hasattr(prefs.preferences, "beta_token"):
+            prefs.preferences.beta_token = api_key
+            logger.info("API key saved automatically for %s", email)
+        _sync_consent_eu_format(prefs, share_data)
+
+        save_credentials_file(api_key, email, name)
+
+        for scene in bpy.data.scenes:
+            if hasattr(scene, "gemini_render"):
+                scene.gemini_render.beta_balance = balance
+                scene.gemini_render.terms_hold = not terms_ok
+
+        _redraw_all_blender_areas()
+    except Exception:
+        logger.exception("Error saving credentials")
+
+
+def _dispatch_google_auth_payload(data: dict) -> None:
+    """Extract OAuth login response fields and schedule credential persistence."""
+    from functools import partial
+    from .threading_utils import execute_in_main_thread
+
+    api_key = str(data.get("api_key") or "")
+    if not api_key:
+        return
+    email = str(data.get("email") or "")
+    name = str(data.get("name") or "")
+    balance = int(data.get("balance") or 0)
+    share_data = bool(data.get("share_render_data", False))
+    terms_ok = bool(data.get("terms_accepted", True))
+    execute_in_main_thread(
+        partial(_apply_google_login_credentials, api_key, email, name, balance, share_data, terms_ok)
+    )
+
+
+def _poll_google_auth_loop(stop_event, session_id: str):
+    """Poll Nanode backend for Google OAuth completion until ready or timeout."""
+    import time
+    from . import beta_api
+
+    deadline = time.monotonic() + 180.0
+    while not stop_event.is_set() and time.monotonic() < deadline:
+        stop_event.wait(1.5)
+        if stop_event.is_set():
+            return
+        try:
+            data = beta_api.poll_google_auth(session_id)
+        except Exception:
+            continue
+        if data.get("status") == "ready":
+            _dispatch_google_auth_payload(data)
+            return
+
+
 class BananaOTGoogleLogin(Operator):
     """Login with Google — opens browser, receives API key automatically"""
     bl_idname = "banana.google_login"
@@ -908,13 +1009,10 @@ class BananaOTGoogleLogin(Operator):
     def execute(self, context):
         import secrets
         import threading
-        import time
         import webbrowser
         from urllib.parse import urlencode
         from . import beta_api
-        from .threading_utils import execute_in_main_thread
 
-        # Cancel any previous polling thread
         if BananaOTGoogleLogin._poll_stop is not None:
             BananaOTGoogleLogin._poll_stop.set()
 
@@ -926,77 +1024,43 @@ class BananaOTGoogleLogin(Operator):
             "session": session_id,
             "hwid": beta_api._get_hwid(),
         })
-        login_url = f"https://api.nanode.tech/auth/google/login?{login_query}"
-        webbrowser.open(login_url)
+        webbrowser.open(f"https://api.nanode.tech/auth/google/login?{login_query}")
 
-        def _poll_loop():
-            deadline = time.monotonic() + 180.0
-            while not stop_event.is_set() and time.monotonic() < deadline:
-                stop_event.wait(1.5)
-                if stop_event.is_set():
-                    return
-                try:
-                    data = beta_api.poll_google_auth(session_id)
-                except Exception:
-                    continue
-                if data.get("status") != "ready":
-                    continue
-
-                api_key = str(data.get("api_key") or "")
-                email = str(data.get("email") or "")
-                name = str(data.get("name") or "")
-                balance = int(data.get("balance") or 0)
-                share_data = bool(data.get("share_render_data", False))
-                terms_ok = bool(data.get("terms_accepted", True))
-
-                if not api_key:
-                    return
-
-                def _save_credentials(
-                    _api_key=api_key,
-                    _email=email,
-                    _name=name,
-                    _balance=balance,
-                    _share_data=share_data,
-                    _terms_ok=terms_ok,
-                ):
-                    try:
-                        import sys
-                        pkg = sys.modules.get(__package__)
-                        prefs = bpy.context.preferences.addons.get(__package__)
-                        if prefs and hasattr(prefs.preferences, "beta_token"):
-                            prefs.preferences.beta_token = _api_key
-                            logger.info("API key saved automatically for %s", _email)
-                        if prefs and hasattr(prefs.preferences, "eu_format") and pkg is not None:
-                            prev = getattr(pkg, "_SYNCING_CONSENT", False)
-                            pkg._SYNCING_CONSENT = True
-                            try:
-                                prefs.preferences.eu_format = _share_data
-                            finally:
-                                pkg._SYNCING_CONSENT = prev
-
-                        save_credentials_file(_api_key, _email, _name)
-
-                        for scene in bpy.data.scenes:
-                            if hasattr(scene, "gemini_render"):
-                                scene.gemini_render.beta_balance = _balance
-                                scene.gemini_render.terms_hold = not _terms_ok
-
-                        for window in bpy.context.window_manager.windows:
-                            for area in window.screen.areas:
-                                area.tag_redraw()
-                    except Exception:
-                        logger.exception("Error saving credentials")
-
-                execute_in_main_thread(_save_credentials)
-                return
-
-        thread = threading.Thread(target=_poll_loop, daemon=True)
+        thread = threading.Thread(target=_poll_google_auth_loop, args=(stop_event, session_id), daemon=True)
         thread.start()
         BananaOTGoogleLogin._thread = thread
 
         self.report({'INFO'}, "Browser opened — sign in with Google and accept terms to connect automatically!")
         return {'FINISHED'}
+
+
+def _resolve_consent_url(context) -> str:
+    """Resolve the Terms & Privacy consent URL from scene properties or backend."""
+    from . import beta_api
+    props = getattr(context.scene, "gemini_render", None)
+    consent_url = (getattr(props, "consent_url", "") or "").strip() if props else ""
+    if not consent_url:
+        info = beta_api.get_credit_info()
+        consent_url = str(info.get("consent_url") or "")
+    return consent_url or "https://nanode.tech/terms/"
+
+
+def _watch_consent_acceptance(stop_ev):
+    """Background loop that polls until updated Terms are accepted or timeout."""
+    import time
+    from . import beta_api
+
+    deadline = time.monotonic() + 180.0
+    while not stop_ev.is_set() and time.monotonic() < deadline:
+        stop_ev.wait(2.0)
+        if stop_ev.is_set():
+            return
+        try:
+            info = beta_api.get_credit_info()
+            if info.get("terms_accepted"):
+                return
+        except Exception:
+            continue
 
 
 class BananaOTOpenConsent(Operator):
@@ -1009,41 +1073,43 @@ class BananaOTOpenConsent(Operator):
 
     def execute(self, context):
         import threading
-        import time
         import webbrowser
-        from . import beta_api
 
-        props = getattr(context.scene, "gemini_render", None)
-        consent_url = (getattr(props, "consent_url", "") or "").strip() if props else ""
-        if not consent_url:
-            info = beta_api.get_credit_info()
-            consent_url = str(info.get("consent_url") or "")
-        if not consent_url:
-            consent_url = "https://nanode.tech/terms/"
-        webbrowser.open(consent_url)
+        webbrowser.open(_resolve_consent_url(context))
 
-        # Auto-poll until user accepts updated Terms so the hold banner clears automatically
         if BananaOTOpenConsent._poll_stop is not None:
             BananaOTOpenConsent._poll_stop.set()
         stop_ev = threading.Event()
         BananaOTOpenConsent._poll_stop = stop_ev
 
-        def _watch_consent():
-            deadline = time.monotonic() + 180.0
-            while not stop_ev.is_set() and time.monotonic() < deadline:
-                stop_ev.wait(2.0)
-                if stop_ev.is_set():
-                    return
-                try:
-                    info = beta_api.get_credit_info()
-                    if info.get("terms_accepted"):
-                        return
-                except Exception:
-                    continue
-
-        threading.Thread(target=_watch_consent, daemon=True).start()
+        threading.Thread(target=_watch_consent_acceptance, args=(stop_ev,), daemon=True).start()
         self.report({'INFO'}, "Opened Nanode Terms & Privacy page — Blender will update automatically once accepted")
         return {'FINISHED'}
+
+
+def _set_render_panel_status(text: str):
+    """Update status text across all scenes and redraw Blender areas."""
+    for scene in bpy.data.scenes:
+        if hasattr(scene, "gemini_render"):
+            scene.gemini_render.status_text = text
+    _redraw_all_blender_areas()
+
+
+def _submit_render_issue_worker(note_text: str):
+    """Send render issue report in background and update panel status."""
+    from . import beta_api
+    from .threading_utils import execute_in_main_thread
+
+    try:
+        res = beta_api.report_render_issue(note_text)
+        rid = res.get("report_id", "")
+        attached = len(res.get("attached_generations") or [])
+        msg = f"Report #{rid} sent ({attached} render(s) attached)"
+    except beta_api.BetaAPIError as exc:
+        msg = f"Report failed: {exc.message}"
+    except Exception as exc:
+        msg = f"Report error: {exc}"
+    execute_in_main_thread(lambda _m=msg: _set_render_panel_status(_m))
 
 
 class BananaOTReportRenderIssue(Operator):
@@ -1078,38 +1144,13 @@ class BananaOTReportRenderIssue(Operator):
 
     def execute(self, context):
         import threading
-        from . import beta_api
-        from .threading_utils import execute_in_main_thread
 
         if not self.confirm_send:
             self.report({'WARNING'}, "Please check the consent box to submit this report")
             return {'CANCELLED'}
 
         note_text = self.note.strip() or "Render issue report"
-
-        def _worker():
-            try:
-                res = beta_api.report_render_issue(note_text)
-                rid = res.get("report_id", "")
-                attached = len(res.get("attached_generations") or [])
-                msg = f"Report #{rid} sent ({attached} render(s) attached)"
-                execute_in_main_thread(lambda _m=msg: _set_panel_status(_m))
-            except beta_api.BetaAPIError as exc:
-                err_msg = f"Report failed: {exc.message}"
-                execute_in_main_thread(lambda _m=err_msg: _set_panel_status(_m))
-            except Exception as exc:
-                err_msg = f"Report error: {exc}"
-                execute_in_main_thread(lambda _m=err_msg: _set_panel_status(_m))
-
-        def _set_panel_status(text):
-            for scene in bpy.data.scenes:
-                if hasattr(scene, "gemini_render"):
-                    scene.gemini_render.status_text = text
-            for window in bpy.context.window_manager.windows:
-                for area in window.screen.areas:
-                    area.tag_redraw()
-
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_submit_render_issue_worker, args=(note_text,), daemon=True).start()
         self.report({'INFO'}, "Sending render issue report in background...")
         return {'FINISHED'}
 

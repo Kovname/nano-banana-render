@@ -425,6 +425,43 @@ def get_balance_info() -> dict:
         return {"balance": -1, "feedback_given": False}
 
 
+def _sync_share_data_preference(bpy_module, share_render_data: Optional[bool]) -> None:
+    if share_render_data is None:
+        return
+    import sys
+
+    pkg = sys.modules.get(__package__)
+    if pkg is None:
+        return
+    prefs = bpy_module.context.preferences.addons.get(__package__)
+    if not (prefs and hasattr(prefs.preferences, "eu_format")):
+        return
+    prev = getattr(pkg, "_SYNCING_CONSENT", False)
+    pkg._SYNCING_CONSENT = True
+    try:
+        prefs.preferences.eu_format = bool(share_render_data)
+    finally:
+        pkg._SYNCING_CONSENT = prev
+
+
+def _apply_scene_consent_props(
+    bpy_module, terms_accepted: Optional[bool], consent_url: str
+) -> None:
+    for scene in bpy_module.data.scenes:
+        if not hasattr(scene, "gemini_render"):
+            continue
+        if terms_accepted is not None:
+            scene.gemini_render.terms_hold = not bool(terms_accepted)
+        if consent_url:
+            scene.gemini_render.consent_url = consent_url
+
+
+def _redraw_all_ui_areas(bpy_module) -> None:
+    for window in bpy_module.context.window_manager.windows:
+        for area in window.screen.areas:
+            area.tag_redraw()
+
+
 def _apply_consent_state_to_ui(
     terms_accepted: Optional[bool],
     consent_url: str = "",
@@ -435,27 +472,11 @@ def _apply_consent_state_to_ui(
         from .threading_utils import execute_in_main_thread
 
         def _update():
-            import sys
             import bpy
-            pkg = sys.modules.get(__package__)
-            if share_render_data is not None and pkg is not None:
-                prefs = bpy.context.preferences.addons.get(__package__)
-                if prefs and hasattr(prefs.preferences, "eu_format"):
-                    prev = getattr(pkg, "_SYNCING_CONSENT", False)
-                    pkg._SYNCING_CONSENT = True
-                    try:
-                        prefs.preferences.eu_format = bool(share_render_data)
-                    finally:
-                        pkg._SYNCING_CONSENT = prev
-            for scene in bpy.data.scenes:
-                if hasattr(scene, "gemini_render"):
-                    if terms_accepted is not None:
-                        scene.gemini_render.terms_hold = not bool(terms_accepted)
-                    if consent_url:
-                        scene.gemini_render.consent_url = consent_url
-            for window in bpy.context.window_manager.windows:
-                for area in window.screen.areas:
-                    area.tag_redraw()
+
+            _sync_share_data_preference(bpy, share_render_data)
+            _apply_scene_consent_props(bpy, terms_accepted, consent_url)
+            _redraw_all_ui_areas(bpy)
 
         execute_in_main_thread(_update)
     except Exception:

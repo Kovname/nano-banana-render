@@ -209,111 +209,179 @@ class ImageEditorProperties(PropertyGroup):
     )
 
 
-class NANO_BANANA_PT_ImageEditor(Panel):
+OP_LOAD_HISTORY_EDIT = "nano_banana.load_history_edit"
+
+
+def _has_valid_smart_points(props) -> bool:
+    """Return True if smart points are enabled and all points have prompts."""
+    if not (getattr(props, 'use_smart_points', False) and getattr(props, 'smart_points', None)):
+        return False
+    return len(props.smart_points) > 0 and all(pt.prompt.strip() for pt in props.smart_points)
+
+
+def _save_image_blender_fallback(image, output_path: str):
+    """Save a Blender image as PNG using Blender's native save()."""
+    original_filepath = image.filepath_raw
+    original_file_format = image.file_format
+    try:
+        image.filepath_raw = output_path
+        image.file_format = 'PNG'
+        image.save()
+    finally:
+        image.filepath_raw = original_filepath
+        image.file_format = original_file_format
+
+
+def _blender_image_to_srgb_uint8(image, is_reference: bool):
+    """Convert Blender image float pixels to top-down sRGB uint8 numpy array."""
+    import numpy as np
+
+    w, h = image.size
+    pixels = np.array(image.pixels[:]).reshape((h, w, image.channels))
+    pixels = np.flip(pixels, axis=0)
+
+    cs_name = image.colorspace_settings.name.lower()
+    is_linear = any(tag in cs_name for tag in ('linear', 'scene', 'raw'))
+
+    if is_linear:
+        if not is_reference:
+            print("[NANO BANANA] Image is linear, applying sRGB gamma...")
+        rgb = np.clip(pixels[:, :, :3], 0.0, 1.0)
+        pixels[:, :, :3] = np.where(
+            rgb <= 0.0031308,
+            rgb * 12.92,
+            1.055 * np.power(rgb, 1.0 / 2.4) - 0.055,
+        )
+    else:
+        if not is_reference:
+            print("[NANO BANANA] Image is sRGB, direct export...")
+        pixels = np.clip(pixels, 0.0, 1.0)
+
+    return (pixels * 255.0 + 0.5).astype(np.uint8)
+
+
+def _export_image_srgb_png(image, output_path: str, is_reference: bool = False):
+    """Export a Blender image to sRGB PNG via PIL, falling back to image.save()."""
+    if not is_reference:
+        print("[NANO BANANA] Exporting image via PIL (sRGB-safe, no view transform)...")
+        print(f"[NANO BANANA] Image colorspace: {image.colorspace_settings.name}")
+        print(f"[NANO BANANA] Image size: {image.size[0]}x{image.size[1]}")
+
+    try:
+        from PIL import Image as PILImage
+
+        pixels_u8 = _blender_image_to_srgb_uint8(image, is_reference)
+        pil_img = (
+            PILImage.fromarray(pixels_u8, 'RGBA')
+            if image.channels == 4
+            else PILImage.fromarray(pixels_u8[:, :, :3], 'RGB')
+        )
+        pil_img.save(output_path, 'PNG')
+        label = "Reference exported via PIL" if is_reference else "PIL export successful"
+        print(f"[NANO BANANA] {label}: {output_path}")
+    except ImportError:
+        if not is_reference:
+            print("[NANO BANANA] PIL not available, falling back to image.save()...")
+        _save_image_blender_fallback(image, output_path)
+    except Exception as e:
+        if not is_reference:
+            print(f"[NANO BANANA] PIL export failed: {e}, falling back to image.save()...")
+        _save_image_blender_fallback(image, output_path)
+
+
+class NanoBananaPTImageEditor(Panel):
     """Main Image Editor panel for AI post-processing"""
     bl_label = "Nanode AI Editor"
     bl_idname = "NANO_BANANA_PT_image_editor"
     bl_space_type = 'IMAGE_EDITOR'
     bl_region_type = 'UI'
     bl_category = "Nanode AI Editor"
-    
+
     @classmethod
     def poll(cls, context):
         """Only show if there's an image in the editor"""
         sima = context.space_data
         return sima and sima.image is not None
-    
-    def draw(self, context):
-        layout = self.layout
-        sima = context.space_data
-        image = sima.image
-        props = context.window_manager.nano_banana_editor
-        
-        # Image info
-        box = layout.box()
-        box.label(text=f"🖼️ {image.name}", icon='IMAGE_DATA')
-        box.label(text=f"📏 {image.size[0]}x{image.size[1]}", icon='EMPTY_DATA')
-        
-        # Model selection
-        box.prop(props, "ai_model", text="Model")
-        
-        # ─── Beta Token Status (Shared with 3D Viewport) ───
-        scene_props = context.scene.gemini_render
-        prefs = context.preferences.addons.get(__package__)
-        has_token = prefs and hasattr(prefs.preferences, 'beta_token') and prefs.preferences.beta_token.strip()
-        
+
+    def _draw_rating_section(self, box, scene_props):
+        """Draw like/dislike buttons for the most recent generation."""
+        if not (scene_props.last_generation_id > 0 and not scene_props.last_generation_rated):
+            return
+        rate_box = box.box()
+        rate_box.label(text="Rate this result:", icon='QUESTION')
+        row = rate_box.row(align=True)
+        op_like = row.operator("banana.rate_generation", text="👍 Good")
+        op_like.rating = "like"
+        op_dislike = row.operator("banana.rate_generation", text="👎 Bad")
+        op_dislike.rating = "dislike"
+
+    def _draw_feedback_section(self, box, scene_props):
+        """Draw feedback form or toggle button."""
+        if scene_props.show_feedback:
+            fb_box = box.box()
+            label = (
+                "Leave additional feedback (no bonus):"
+                if scene_props.has_submitted_feedback
+                else "Leave feedback (min. 50 chars) for +50 generations!"
+            )
+            fb_box.label(text=label, icon='INFO')
+            fb_box.prop(scene_props, "feedback_text", text="")
+            row = fb_box.row()
+            row.enabled = len(scene_props.feedback_text.strip()) >= 50
+            row.operator("banana.send_feedback", text="Submit Feedback", icon='CHECKMARK')
+            return
+
+        row = box.row()
+        if scene_props.has_submitted_feedback:
+            row.operator("banana.toggle_feedback", text="Thanks for your Feedback!", icon='CHECKMARK')
+        else:
+            row.operator("banana.toggle_feedback", text="Leave Feedback (+50 Credits)", icon='OUTLINER_OB_LIGHT')
+
+    def _draw_account_section(self, layout, box, props, scene_props, has_token):
+        """Draw login button or credits, cost, rating, and feedback UI."""
         if not has_token:
             row = layout.row()
             row.alert = True
             row.operator("banana.google_login", text="Login with Google", icon='URL')
+            return
+
+        res = getattr(props, 'resolution', '1024')
+        cost = get_image_cost(props.ai_model, res)
+        row = box.row()
+        row.scale_y = 0.8
+        if cost is None:
+            row.alert = True
+            row.label(text=get_unsupported_resolution_message(props.ai_model), icon='ERROR')
         else:
-            # ─── Cost per render ───
-            res = getattr(props, 'resolution', '1024')
-            cost = get_image_cost(props.ai_model, res)
-            row = box.row()
-            row.scale_y = 0.8
-            if cost is None:
-                row.alert = True
-                row.label(text=get_unsupported_resolution_message(props.ai_model), icon='ERROR')
-            else:
-                row.label(text=f"Cost: {cost} credits per render")
-            
-            row = box.row(align=True)
-            if scene_props.beta_balance >= 0:
-                row.label(text=f"Credits: {scene_props.beta_balance}")
-            else:
-                row.label(text="Credits: ...")
-            row.operator("banana.refresh_balance", text="", icon='FILE_REFRESH')
-            op = row.operator("wm.url_open", text="Buy Credits", icon='PLUS')
-            op.url = "https://nanode.tech/pricing/"
-            
-            # ─── Rating buttons (after render) ────────────────
-            if scene_props.last_generation_id > 0 and not scene_props.last_generation_rated:
-                rate_box = box.box()
-                rate_box.label(text="Rate this result:", icon='QUESTION')
-                row = rate_box.row(align=True)
-                op_like = row.operator("banana.rate_generation", text="👍 Good")
-                op_like.rating = "like"
-                op_dislike = row.operator("banana.rate_generation", text="👎 Bad")
-                op_dislike.rating = "dislike"
-            
-            # ─── Feedback section ─────────────────────────────
-            if scene_props.show_feedback:
-                fb_box = box.box()
-                if scene_props.has_submitted_feedback:
-                    fb_box.label(text="Leave additional feedback (no bonus):", icon='INFO')
-                else:
-                    fb_box.label(text="Leave feedback (min. 50 chars) for +50 generations!", icon='INFO')
-                fb_box.prop(scene_props, "feedback_text", text="")
-                row = fb_box.row()
-                row.enabled = len(scene_props.feedback_text.strip()) >= 50
-                row.operator("banana.send_feedback", text="Submit Feedback", icon='CHECKMARK')
-            else:
-                row = box.row()
-                if scene_props.has_submitted_feedback:
-                    row.operator("banana.toggle_feedback", text="Thanks for your Feedback!", icon='CHECKMARK')
-                else:
-                    row.operator("banana.toggle_feedback", text="Leave Feedback (+50 Credits)", icon='OUTLINER_OB_LIGHT')
-        
-        # Convert Render Result button
+            row.label(text=f"Cost: {cost} credits per render")
+
+        row = box.row(align=True)
+        balance_text = f"Credits: {scene_props.beta_balance}" if scene_props.beta_balance >= 0 else "Credits: ..."
+        row.label(text=balance_text)
+        row.operator("banana.refresh_balance", text="", icon='FILE_REFRESH')
+        op = row.operator("wm.url_open", text="Buy Credits", icon='PLUS')
+        op.url = "https://nanode.tech/pricing/"
+
+        self._draw_rating_section(box, scene_props)
+        self._draw_feedback_section(box, scene_props)
+
+    def _draw_output_settings_section(self, box, image, props):
+        """Draw Render Result conversion, resolution, and background settings."""
         if image.type == 'RENDER_RESULT':
             box.separator()
             box.label(text="⚠️ Render Result is read-only", icon='INFO')
             row = box.row()
             row.scale_y = 1.2
             row.operator("nano_banana.convert_render_result", text="Convert to Editable", icon='IMAGE_RGB')
-        
-        # Resolution selection
+
         box.label(text="Output Resolution:", icon='FULLSCREEN_ENTER')
         box.prop(props, "resolution", text="")
-        
-        # Warn if selected resolution is unsupported by the active model
+
         if not supports_image_resolution(props.ai_model, props.resolution):
             row = box.row()
             row.alert = True
             row.label(text=get_unsupported_resolution_message(props.ai_model), icon='ERROR')
 
-        # Native RGBA alpha background selector (Nano Banana 3)
         bg_row = box.row()
         bg_row.enabled = supports_native_alpha(props.ai_model)
         bg_row.prop(props, "background_mode", text="Background")
@@ -321,125 +389,82 @@ class NANO_BANANA_PT_ImageEditor(Panel):
             hint = box.row()
             hint.scale_y = 0.75
             hint.label(text="Select Nano Banana 3 for transparent RGBA", icon='INFO')
-        
-        # Edit prompt
-        layout.separator()
-        box = layout.box()
-        box.label(text="Edit Instructions:", icon='TEXT')
-        box.prop(props, "edit_prompt", text="")
-        
-        # Inpainting mode
+
+    def _draw_inpainting_section(self, layout, context, props):
+        """Draw inpainting toggle, paint controls, and brush settings."""
         layout.separator()
         box = layout.box()
         row = box.row()
         row.prop(props, "use_inpainting", text="✏️ Inpainting", toggle=True)
-        
-        if props.use_inpainting:
-            sima = context.space_data
-            is_paint_mode = sima and sima.mode == 'PAINT'
-            
-            # Draw button
-            row = box.row()
-            row.scale_y = 1.5
-            
-            if is_paint_mode:
-                row.operator("nano_banana.apply_inpaint", text="Apply Drawing", icon='NONE')
-            else:
-                row.operator("nano_banana.switch_to_paint", text="Draw", icon='NONE')
-            
-            # Brush settings (only active when in paint mode)
-            settings_box = box.box()
-            settings_box.label(text="Brush Settings:")
-            settings_box.enabled = is_paint_mode
-            col = settings_box.column(align=True)
-            col.prop(props, "brush_size")
-            col.prop(props, "brush_color", text="Color")
-        
-        # Smart Points mode (toggle, like inpainting)
-        layout.separator()
-        box = layout.box()
+        if not props.use_inpainting:
+            return
+
+        sima = context.space_data
+        is_paint_mode = bool(sima and sima.mode == 'PAINT')
+
         row = box.row()
-        row.prop(props, "use_smart_points", text="📍 Smart Points", toggle=True)
-        
-        if props.use_smart_points:
-            _sp.draw_smart_points_ui(box, props)
-        
-        # Reference Image section (add objects/people)
+        row.scale_y = 1.5
+        if is_paint_mode:
+            row.operator("nano_banana.apply_inpaint", text="Apply Drawing", icon='NONE')
+        else:
+            row.operator("nano_banana.switch_to_paint", text="Draw", icon='NONE')
+
+        settings_box = box.box()
+        settings_box.label(text="Brush Settings:")
+        settings_box.enabled = is_paint_mode
+        col = settings_box.column(align=True)
+        col.prop(props, "brush_size")
+        col.prop(props, "brush_color", text="Color")
+
+    def _draw_reference_image_section(self, layout, props):
+        """Draw reference image toggle, picker, and usage hints."""
         layout.separator()
         box = layout.box()
         row = box.row()
         row.prop(props, "use_reference_image", text="📷 Reference Image", toggle=True)
-        
-        if props.use_reference_image:
-            # Use prop_search to select from existing images without switching
-            row = box.row(align=True)
-            row.prop_search(props, "reference_image", bpy.data, "images", text="", icon='IMAGE_DATA')
-            
-            # Custom load button that doesn't switch Image Editor
-            row.operator("nano_banana.load_reference_image", text="", icon='FILEBROWSER')
-            
-            # Unlink button
-            if props.reference_image:
-                row.operator("nano_banana.unlink_reference_image", text="", icon='X')
-            
-            if props.reference_image:
-                box.label(text=f"✓ {props.reference_image.name}", icon='CHECKMARK')
-                
-                # Show hint - inpainting is optional
-                if props.use_inpainting:
-                    box.label(text="Draw WHERE (optional)", icon='INFO')
-                else:
-                    box.label(text="Describe what/where to add", icon='INFO')
-            else:
-                box.label(text="Click 📂 to load", icon='INFO')
-        
-        # ── Determine if smart points provide a valid prompt ──
-        has_sp = (props.use_smart_points
-                  and len(props.smart_points) > 0
-                  and all(pt.prompt.strip() for pt in props.smart_points))
-        
-        # Main action buttons (skip if inpainting - has own button)
-        if not props.use_inpainting:
-            layout.separator()
-            col = layout.column(align=True)
-            col.scale_y = 1.8
-            
-            if props.is_editing:
-                col.enabled = False
-                col.operator(OP_APPLY_EDIT, text="🔄 Processing...", icon='NONE')
-            else:
-                if props.edit_prompt.strip() or props.use_reference_image or has_sp:
-                    col.operator(OP_APPLY_EDIT, text="✨ Apply AI Edit", icon='NONE')
-                else:
-                    col.enabled = False
-                    col.operator(OP_APPLY_EDIT, text="Enter prompt", icon='NONE')
-        
-        # Render button for inpainting
-        if props.use_inpainting:
-            layout.separator()
-            col = layout.column(align=True)
-            col.scale_y = 1.8
-            
-            if props.is_editing:
-                col.enabled = False
-                col.operator(OP_APPLY_EDIT, text="🔄 Processing...", icon='TIME')
-            else:
-                if props.edit_prompt.strip() or has_sp:
-                    col.operator(OP_APPLY_EDIT, text="Render", icon='NONE')
-                else:
-                    col.enabled = False
-                    col.operator(OP_APPLY_EDIT, text="Enter prompt first", icon='INFO')
-        
-        # Quick actions
-        layout.separator()
-        box = layout.box()
-        box.label(text="Finalize & Adjust:", icon='IMAGE_RGB')
-        col = box.column(align=True)
-        col.scale_y = 1.3
-        col.enabled = not props.is_editing
-        col.operator("nano_banana.finalize_composite", text="Finalize Composite")
+        if not props.use_reference_image:
+            return
 
-        # Nano Banana 3 native tools: Cutout (Alpha) + Direct Upscale
+        row = box.row(align=True)
+        row.prop_search(props, "reference_image", bpy.data, "images", text="", icon='IMAGE_DATA')
+        row.operator("nano_banana.load_reference_image", text="", icon='FILEBROWSER')
+
+        if props.reference_image:
+            row.operator("nano_banana.unlink_reference_image", text="", icon='X')
+            box.label(text=f"✓ {props.reference_image.name}", icon='CHECKMARK')
+            hint = "Draw WHERE (optional)" if props.use_inpainting else "Describe what/where to add"
+            box.label(text=hint, icon='INFO')
+        else:
+            box.label(text="Click 📂 to load", icon='INFO')
+
+    def _draw_primary_action_button(self, layout, props, has_sp):
+        """Draw the main Apply AI Edit or inpainting Render button."""
+        layout.separator()
+        col = layout.column(align=True)
+        col.scale_y = 1.8
+
+        if props.is_editing:
+            col.enabled = False
+            icon = 'TIME' if props.use_inpainting else 'NONE'
+            col.operator(OP_APPLY_EDIT, text="🔄 Processing...", icon=icon)
+            return
+
+        if props.use_inpainting:
+            if props.edit_prompt.strip() or has_sp:
+                col.operator(OP_APPLY_EDIT, text="Render", icon='NONE')
+            else:
+                col.enabled = False
+                col.operator(OP_APPLY_EDIT, text="Enter prompt first", icon='INFO')
+            return
+
+        if props.edit_prompt.strip() or props.use_reference_image or has_sp:
+            col.operator(OP_APPLY_EDIT, text="✨ Apply AI Edit", icon='NONE')
+        else:
+            col.enabled = False
+            col.operator(OP_APPLY_EDIT, text="Enter prompt", icon='NONE')
+
+    def _draw_nb3_tools_section(self, layout, props):
+        """Draw Nano Banana 3 native Cutout (Alpha) and Direct Upscale buttons."""
         nb3_box = layout.box()
         nb3_box.label(text="Nano Banana 3 Tools:", icon='IMAGE_ALPHA')
         nb3_col = nb3_box.column(align=True)
@@ -459,7 +484,105 @@ class NANO_BANANA_PT_ImageEditor(Panel):
             hint_row = nb3_box.row()
             hint_row.scale_y = 0.75
             hint_row.label(text="Select Nano Banana 3 to enable", icon='INFO')
-        
+
+    def _draw_history_item(self, layout, context, item, actual_index, edit_number):
+        """Draw a single entry in the edit history list."""
+        from . import history_previews
+        box = layout.box()
+
+        header = box.row()
+        header.label(text=f"Edit #{edit_number} \u2022 {item.timestamp}", icon='TIME')
+
+        row = box.row()
+        icon_id = history_previews.get_preview_icon_id_safe(item.filepath, item.image_name)
+        if icon_id:
+            row.template_icon(icon_value=icon_id, scale=4.0)
+        else:
+            col_icon = row.column()
+            col_icon.scale_x = 0.5
+            col_icon.scale_y = 4.0
+            col_icon.label(text="", icon='IMAGE_DATA')
+
+        col = row.column()
+        prompt_prev = item.prompt[:40] + "..." if len(item.prompt) > 40 else item.prompt
+        col.label(text=prompt_prev, icon='TEXT')
+
+        actions = col.row(align=True)
+        current_img = getattr(context.space_data, 'image', None) if context.space_data else None
+        is_showing_result = bool(current_img and current_img.name == item.image_name)
+
+        if is_showing_result and item.original_image_name:
+            load_btn = actions.operator(OP_LOAD_HISTORY_EDIT, text="Show Original", icon='LOOP_BACK')
+            load_btn.load_original = True
+        else:
+            load_btn = actions.operator(OP_LOAD_HISTORY_EDIT, text="Restore Edit", icon='IMAGE_DATA')
+            load_btn.load_original = False
+        load_btn.history_index = actual_index
+
+        copy_btn = actions.operator("nano_banana.copy_prompt", text="Copy Prompt", icon='COPYDOWN')
+        copy_btn.prompt_text = item.prompt
+
+    def _draw_history_section(self, layout, context, props):
+        """Draw toggleable edit history section."""
+        total = len(props.edit_history)
+        if total == 0:
+            return
+        layout.separator()
+        row = layout.row()
+        toggle_label = "Hide History" if props.show_history else f"History ({total} edits)"
+        row.prop(props, "show_history", text=toggle_label, toggle=True, icon='TIME')
+        if not props.show_history:
+            return
+        for i, item in enumerate(reversed(props.edit_history)):
+            self._draw_history_item(layout, context, item, total - 1 - i, total - i)
+
+    def draw(self, context):
+        layout = self.layout
+        image = context.space_data.image
+        props = context.window_manager.nano_banana_editor
+
+        # Image info & model selection
+        box = layout.box()
+        box.label(text=f"🖼️ {image.name}", icon='IMAGE_DATA')
+        box.label(text=f"📏 {image.size[0]}x{image.size[1]}", icon='EMPTY_DATA')
+        box.prop(props, "ai_model", text="Model")
+
+        scene_props = context.scene.gemini_render
+        prefs = context.preferences.addons.get(__package__)
+        has_token = bool(prefs and hasattr(prefs.preferences, 'beta_token') and prefs.preferences.beta_token.strip())
+
+        self._draw_account_section(layout, box, props, scene_props, has_token)
+        self._draw_output_settings_section(box, image, props)
+
+        # Edit prompt
+        layout.separator()
+        box = layout.box()
+        box.label(text="Edit Instructions:", icon='TEXT')
+        box.prop(props, "edit_prompt", text="")
+
+        self._draw_inpainting_section(layout, context, props)
+
+        # Smart Points mode
+        layout.separator()
+        box = layout.box()
+        box.row().prop(props, "use_smart_points", text="📍 Smart Points", toggle=True)
+        if props.use_smart_points:
+            _sp.draw_smart_points_ui(box, props)
+
+        self._draw_reference_image_section(layout, props)
+        self._draw_primary_action_button(layout, props, _has_valid_smart_points(props))
+
+        # Quick actions
+        layout.separator()
+        box = layout.box()
+        box.label(text="Finalize & Adjust:", icon='IMAGE_RGB')
+        col = box.column(align=True)
+        col.scale_y = 1.3
+        col.enabled = not props.is_editing
+        col.operator("nano_banana.finalize_composite", text="Finalize Composite")
+
+        self._draw_nb3_tools_section(layout, props)
+
         layout.separator()
         row = layout.row(align=True)
         row.scale_y = 1.2
@@ -469,64 +592,8 @@ class NANO_BANANA_PT_ImageEditor(Panel):
         layout.separator()
         box = layout.box()
         box.label(text=props.status_text, icon='INFO')
-        
-        # History
-        if len(props.edit_history) > 0:
-            layout.separator()
-            row = layout.row()
-            row.prop(props, "show_history", 
-                    text=f"History ({len(props.edit_history)} edits)" if not props.show_history else "Hide History",
-                    toggle=True, icon='TIME')
-            
-            if props.show_history:
-                from . import history_previews
-                for i, item in enumerate(reversed(props.edit_history)):
-                    actual_index = len(props.edit_history) - 1 - i
-                    edit_number = len(props.edit_history) - i
-                    
-                    box = layout.box()
-                    
-                    # Header
-                    header = box.row()
-                    header.label(text=f"Edit #{edit_number} \u2022 {item.timestamp}", icon='TIME')
-                    
-                    row = box.row()
-                    # Icon
-                    icon_id = history_previews.get_preview_icon_id_safe(item.filepath, item.image_name)
-                    if icon_id:
-                        row.template_icon(icon_value=icon_id, scale=4.0)
-                    else:
-                        col_icon = row.column()
-                        col_icon.scale_x = 0.5
-                        col_icon.scale_y = 4.0
-                        col_icon.label(text="", icon='IMAGE_DATA')
-                        
-                    col = row.column()
-                    
-                    # Prompt preview
-                    prompt_prev = item.prompt[:40] + "..." if len(item.prompt) > 40 else item.prompt
-                    col.label(text=prompt_prev, icon='TEXT')
-                    
-                    # Actions row
-                    actions = col.row(align=True)
-                    
-                    is_showing_result = False
-                    if context.space_data and hasattr(context.space_data, 'image') and context.space_data.image:
-                        is_showing_result = (context.space_data.image.name == item.image_name)
-                    
-                    OP_LOAD_HISTORY_EDIT = "nano_banana.load_history_edit"
 
-                    if is_showing_result and item.original_image_name:
-                        load_btn = actions.operator(OP_LOAD_HISTORY_EDIT, text="Show Original", icon='LOOP_BACK')
-                        load_btn.history_index = actual_index
-                        load_btn.load_original = True
-                    else:
-                        load_btn = actions.operator(OP_LOAD_HISTORY_EDIT, text="Restore Edit", icon='IMAGE_DATA')
-                        load_btn.history_index = actual_index
-                        load_btn.load_original = False
-                    
-                    copy_btn = actions.operator("nano_banana.copy_prompt", text="Copy Prompt", icon='COPYDOWN')
-                    copy_btn.prompt_text = item.prompt
+        self._draw_history_section(layout, context, props)
 
 
 
@@ -560,269 +627,150 @@ class NanoBananaOTApplyEdit(Operator):
     force_background: StringProperty(default="", options={'HIDDEN', 'SKIP_SAVE'})
     force_resolution: StringProperty(default="", options={'HIDDEN', 'SKIP_SAVE'})
     
+    def _validate_edit_request(self, context, props, cfg) -> Optional[tuple]:
+        """Validate prompt, auth token, model capabilities; return (token, background_param) or None."""
+        is_special = cfg["is_special"]
+        if not is_special and not props.edit_prompt.strip() and not props.use_reference_image and not cfg["has_sp"]:
+            self.report({'ERROR'}, "Enter edit instructions or select reference image")
+            return None
+
+        prefs = context.preferences.addons.get(__package__)
+        token = prefs.preferences.beta_token.strip() if (prefs and hasattr(prefs.preferences, 'beta_token')) else ""
+        if not token:
+            self.report({'ERROR'}, "Beta token not set. Enter it in addon preferences.")
+            return None
+
+        if not supports_image_resolution(props.ai_model, cfg["resolution"]):
+            self.report({'ERROR'}, get_unsupported_resolution_message(props.ai_model))
+            return None
+
+        if self.force_background and self.force_background.upper() == 'TRANSPARENT' and not supports_native_alpha(props.ai_model):
+            self.report({'ERROR'}, "Transparent background (RGBA) requires Nano Banana 3")
+            return None
+
+        if cfg["task"] == "UPSCALE" and not supports_direct_upscale(props.ai_model):
+            self.report({'ERROR'}, "Direct Upscale requires Nano Banana 3")
+            return None
+
+        requested_bg = self.force_background or getattr(props, 'background_mode', 'AUTO')
+        background_param = normalize_background_mode(requested_bg) if supports_native_alpha(props.ai_model) else None
+        return token, background_param
+
+    def _prepare_smart_points_prompt(self, image, props, api_prompt: str) -> Optional[tuple]:
+        """Build Smart Points composite and prompt; return (sp_json_str, composite_path, api_prompt) or None."""
+        import json
+        sp_data = [
+            {"x": p.pos_x, "y": p.pos_y, "prompt": p.prompt, "color": list(p.color)}
+            for p in props.smart_points
+        ]
+        sp_json_str = json.dumps(sp_data)
+        composite_path, _ = _sp.build_composite(image, props.smart_points)
+        if not composite_path:
+            props.is_editing = False
+            self.report({'ERROR'}, "Failed to build Smart Points composite")
+            return None
+
+        sp_prompt = _sp.build_prompt(props.smart_points)
+        combined = f"{sp_prompt}\n\nADDITIONAL INSTRUCTIONS:\n{api_prompt}" if api_prompt.strip() else sp_prompt
+        print("[SMART POINTS] Composite ready as reference, prompt built")
+        return sp_json_str, composite_path, combined
+
+    def _prepare_edit_inputs(self, image, props, temp_dir: str, cfg: dict) -> Optional[dict]:
+        """Export input/reference images, inpaint guide, and Smart Points composite."""
+        image_path = os.path.join(temp_dir, "original.png")
+        _export_image_srgb_png(image, image_path, is_reference=False)
+
+        reference_path = None
+        if not cfg["is_special"] and props.use_reference_image and props.reference_image:
+            reference_path = os.path.join(temp_dir, "reference.png")
+            _export_image_srgb_png(props.reference_image, reference_path, is_reference=True)
+
+        inpaint_guide_path = None
+        if not cfg["is_special"] and props.use_inpainting:
+            inpaint_guide_path = self._extract_inpaint_guide(image, temp_dir)
+            if not inpaint_guide_path:
+                props.is_editing = False
+                self.report({'WARNING'}, "No drawing found. Click Draw and paint something!")
+                return None
+            print(f"[NANO BANANA] Extracted inpaint guide: {inpaint_guide_path}")
+
+        base_prompt = self.override_prompt.strip() or props.edit_prompt
+        user_prompt, api_prompt = base_prompt, base_prompt
+        sp_json_str = ""
+
+        if cfg["has_sp"]:
+            sp_result = self._prepare_smart_points_prompt(image, props, api_prompt)
+            if sp_result is None:
+                return None
+            sp_json_str, reference_path, api_prompt = sp_result
+
+        return {
+            "image_path": image_path,
+            "reference_path": reference_path,
+            "mask_path": inpaint_guide_path,
+            "user_prompt": user_prompt,
+            "api_prompt": api_prompt,
+            "sp_json_str": sp_json_str,
+        }
+
     def execute(self, context):
         props = context.window_manager.nano_banana_editor
-        sima = context.space_data
-        image = sima.image
-        
+        image = context.space_data.image
+
         if not image:
             self.report({'ERROR'}, MSG_NO_IMAGE)
             return {'CANCELLED'}
 
-        effective_resolution = self.force_resolution or props.resolution
         effective_task = (self.image_task or "").strip().upper() or None
-        is_special_action = bool(self.override_prompt.strip()) or bool(effective_task)
-        
-        # Check if smart points provide a prompt
-        has_sp = (not is_special_action
-                  and hasattr(props, 'use_smart_points') and props.use_smart_points
-                  and hasattr(props, 'smart_points') and len(props.smart_points) > 0
-                  and all(pt.prompt.strip() for pt in props.smart_points))
-        
-        # Validate prompt
-        if not is_special_action and not props.edit_prompt.strip() and not props.use_reference_image and not has_sp:
-            self.report({'ERROR'}, "Enter edit instructions or select reference image")
-            return {'CANCELLED'}
-        
-        # Validate beta token
-        prefs = context.preferences.addons.get(__package__)
-        has_token = prefs and hasattr(prefs.preferences, 'beta_token') and prefs.preferences.beta_token.strip()
-        if not has_token:
-            self.report({'ERROR'}, "Beta token not set. Enter it in addon preferences.")
-            return {'CANCELLED'}
+        is_special = bool(self.override_prompt.strip()) or bool(effective_task)
+        cfg = {
+            "resolution": self.force_resolution or props.resolution,
+            "task": effective_task,
+            "is_special": is_special,
+            "has_sp": (not is_special) and _has_valid_smart_points(props),
+        }
 
-        if not supports_image_resolution(props.ai_model, effective_resolution):
-            self.report({'ERROR'}, get_unsupported_resolution_message(props.ai_model))
+        validated = self._validate_edit_request(context, props, cfg)
+        if validated is None:
             return {'CANCELLED'}
+        token, background_param = validated
 
-        requested_bg = self.force_background or getattr(props, 'background_mode', 'AUTO')
-        if self.force_background and self.force_background.upper() == 'TRANSPARENT' and not supports_native_alpha(props.ai_model):
-            self.report({'ERROR'}, "Transparent background (RGBA) requires Nano Banana 3")
-            return {'CANCELLED'}
-        if effective_task == "UPSCALE" and not supports_direct_upscale(props.ai_model):
-            self.report({'ERROR'}, "Direct Upscale requires Nano Banana 3")
-            return {'CANCELLED'}
-        background_param = normalize_background_mode(requested_bg) if supports_native_alpha(props.ai_model) else None
-        
-        # Start edit in background thread
         props.is_editing = True
         props.status_text = "Starting AI edit..."
-        
-        try:
-            from . import image_edit_thread
-            
-            # Save current image to temp file
-            import tempfile
-            import os
-            
-            temp_dir = tempfile.mkdtemp(prefix="nano_banana_edit_")
-            image_path = os.path.join(temp_dir, "original.png")
-            
-            # ─── CRITICAL: Export image with correct sRGB color ───
-            # Blender stores pixel data internally as SCENE-LINEAR floats.
-            # image.save() writes them with the image's colorspace inverse transform,
-            # but this can fail or produce incorrect results for packed/AI-generated images.
-            # save_render() applies the View Transform (Filmic/AgX) which destroys colors.
-            #
-            # SOLUTION: Read raw linear pixel data → apply sRGB gamma manually → save via PIL.
-            # This produces a perfectly correct sRGB PNG every time, regardless of
-            # Blender's color management settings or the image's internal state.
-            print("[NANO BANANA] Exporting image via PIL (sRGB-safe, no view transform)...")
-            print(f"[NANO BANANA] Image colorspace: {image.colorspace_settings.name}")
-            print(f"[NANO BANANA] Image size: {image.size[0]}x{image.size[1]}")
-            
-            try:
-                from PIL import Image as PILImage
-                import numpy as np
-                
-                w, h = image.size
-                
-                # Read raw pixel data from Blender (always linear floats, RGBA)
-                pixels = np.array(image.pixels[:]).reshape((h, w, image.channels))
-                
-                # Flip vertically (Blender stores bottom-up, PIL expects top-down)
-                pixels = np.flip(pixels, axis=0)
-                
-                # Determine if this image is stored as linear or sRGB internally
-                cs_name = image.colorspace_settings.name.lower()
-                is_linear = ('linear' in cs_name or 'scene' in cs_name or 'raw' in cs_name)
-                
-                if is_linear:
-                    # Image IS linear → apply sRGB gamma curve for PNG output
-                    print("[NANO BANANA] Image is linear, applying sRGB gamma...")
-                    rgb = pixels[:, :, :3]
-                    # sRGB gamma: linear → sRGB
-                    rgb = np.clip(rgb, 0.0, 1.0)
-                    srgb = np.where(rgb <= 0.0031308,
-                                    rgb * 12.92,
-                                    1.055 * np.power(rgb, 1.0 / 2.4) - 0.055)
-                    pixels[:, :, :3] = srgb
-                else:
-                    # Image is already sRGB-tagged → pixels are already in sRGB space
-                    # Just clamp to valid output range
-                    print("[NANO BANANA] Image is sRGB, direct export...")
-                    pixels = np.clip(pixels, 0.0, 1.0)
-                
-                # Convert float [0,1] → uint8 [0,255]
-                pixels_u8 = (pixels * 255.0 + 0.5).astype(np.uint8)
-                
-                # Create PIL image
-                if image.channels == 4:
-                    pil_img = PILImage.fromarray(pixels_u8, 'RGBA')
-                else:
-                    pil_img = PILImage.fromarray(pixels_u8[:, :, :3], 'RGB')
-                
-                pil_img.save(image_path, 'PNG')
-                print(f"[NANO BANANA] PIL export successful: {image_path}")
-                
-            except ImportError:
-                # PIL not available — fallback to Blender's save()
-                print("[NANO BANANA] PIL not available, falling back to image.save()...")
-                original_filepath = image.filepath_raw
-                original_file_format = image.file_format
-                try:
-                    image.filepath_raw = image_path
-                    image.file_format = 'PNG'
-                    image.save()
-                finally:
-                    image.filepath_raw = original_filepath
-                    image.file_format = original_file_format
-            except Exception as e:
-                print(f"[NANO BANANA] PIL export failed: {e}, falling back to image.save()...")
-                original_filepath = image.filepath_raw
-                original_file_format = image.file_format
-                try:
-                    image.filepath_raw = image_path
-                    image.file_format = 'PNG'
-                    image.save()
-                finally:
-                    image.filepath_raw = original_filepath
-                    image.file_format = original_file_format
-            
-            # Get reference image path if provided (skip for direct upscale / background removal)
-            reference_path = None
-            if not is_special_action and props.use_reference_image and props.reference_image:
-                reference_path = os.path.join(temp_dir, "reference.png")
-                
-                # Save reference using PIL (same sRGB-safe method as main image)
-                ref_image = props.reference_image
-                
-                try:
-                    from PIL import Image as PILImage
-                    import numpy as np
-                    
-                    rw, rh = ref_image.size
-                    ref_pixels = np.array(ref_image.pixels[:]).reshape((rh, rw, ref_image.channels))
-                    ref_pixels = np.flip(ref_pixels, axis=0)
-                    
-                    cs_name = ref_image.colorspace_settings.name.lower()
-                    is_linear = ('linear' in cs_name or 'scene' in cs_name or 'raw' in cs_name)
-                    
-                    if is_linear:
-                        rgb = ref_pixels[:, :, :3]
-                        rgb = np.clip(rgb, 0.0, 1.0)
-                        srgb = np.where(rgb <= 0.0031308,
-                                        rgb * 12.92,
-                                        1.055 * np.power(rgb, 1.0 / 2.4) - 0.055)
-                        ref_pixels[:, :, :3] = srgb
-                    else:
-                        ref_pixels = np.clip(ref_pixels, 0.0, 1.0)
-                    
-                    ref_u8 = (ref_pixels * 255.0 + 0.5).astype(np.uint8)
-                    if ref_image.channels == 4:
-                        pil_ref = PILImage.fromarray(ref_u8, 'RGBA')
-                    else:
-                        pil_ref = PILImage.fromarray(ref_u8[:, :, :3], 'RGB')
-                    pil_ref.save(reference_path, 'PNG')
-                    print(f"[NANO BANANA] Reference exported via PIL: {reference_path}")
-                    
-                except Exception:
-                    # Fallback to Blender save()
-                    ref_original_filepath = ref_image.filepath_raw
-                    ref_original_format = ref_image.file_format
-                    try:
-                        ref_image.filepath_raw = reference_path
-                        ref_image.file_format = 'PNG'
-                        ref_image.save()
-                    finally:
-                        ref_image.filepath_raw = ref_original_filepath
-                        ref_image.file_format = ref_original_format
-            
-            # Get inpainting guide if enabled (skip for direct upscale / background removal)
-            inpaint_guide_path = None
-            if not is_special_action and props.use_inpainting:
-                # Extract user's drawing as guide for AI
-                inpaint_guide_path = self._extract_inpaint_guide(image, temp_dir)
-                if not inpaint_guide_path:
-                    props.is_editing = False
-                    self.report({'WARNING'}, "No drawing found. Click Draw and paint something!")
-                    return {'CANCELLED'}
-                print(f"[NANO BANANA] Extracted inpaint guide: {inpaint_guide_path}")
-            
-            # ── Smart Points: build composite & override prompt ──
-            if self.override_prompt.strip():
-                user_prompt = self.override_prompt.strip()
-                api_prompt = self.override_prompt.strip()
-            else:
-                user_prompt = props.edit_prompt
-                api_prompt = props.edit_prompt
-            sp_json_str = ""
-            
-            if has_sp:
-                import json
-                # Create JSON snapshot for history
-                sp_data = [{"x": p.pos_x, "y": p.pos_y, "prompt": p.prompt, "color": list(p.color)} for p in props.smart_points]
-                sp_json_str = json.dumps(sp_data)
-                
-                # Build composite on top of the CURRENT image — the same one
-                # exported as original.png, so markers align with what is sent.
-                composite_path, _ = _sp.build_composite(image, props.smart_points)
-                if composite_path:
-                    # Two-image workflow: original = main image, composite = reference
-                    reference_path = composite_path
-                    sp_prompt = _sp.build_prompt(props.smart_points)
-                    if api_prompt.strip():
-                        api_prompt = f"{sp_prompt}\n\nADDITIONAL INSTRUCTIONS:\n{api_prompt}"
-                    else:
-                        api_prompt = sp_prompt
-                    print("[SMART POINTS] Composite ready as reference, prompt built")
-                else:
-                    props.is_editing = False
-                    self.report({'ERROR'}, "Failed to build Smart Points composite")
-                    return {'CANCELLED'}
-            
-            # Original image is always the main input
-            final_image_path = image_path
-            
-            # Map model enum to API model name
-            model_name = MODEL_MAP.get(props.ai_model, 'gemini-nano-banana-3')
-            
-            # Get auth token (Google API key or beta token)
-            token = prefs.preferences.beta_token.strip() if prefs else ""
 
-            # Start background thread
+        try:
+            import tempfile
+            from . import image_edit_thread, render_overlay
+
+            temp_dir = tempfile.mkdtemp(prefix="nano_banana_edit_")
+            inputs = self._prepare_edit_inputs(image, props, temp_dir, cfg)
+            if inputs is None:
+                return {'CANCELLED'}
+
+            model_name = MODEL_MAP.get(props.ai_model, 'gemini-nano-banana-3')
+            options = image_edit_thread.EditOptions(
+                mask_path=inputs["mask_path"],
+                reference_path=inputs["reference_path"],
+                smart_points_json=inputs["sp_json_str"],
+                size_params=(cfg["resolution"], (image.size[0], image.size[1])),
+                model_name=model_name,
+                is_smart_points=cfg["has_sp"],
+                background=background_param,
+                image_task=cfg["task"],
+            )
             thread = image_edit_thread.ImageEditThread(
-                image_path=final_image_path,
-                user_prompt=user_prompt,
-                api_prompt=api_prompt,
-                mask_path=inpaint_guide_path,
-                reference_path=reference_path,
+                image_path=inputs["image_path"],
+                user_prompt=inputs["user_prompt"],
+                api_prompt=inputs["api_prompt"],
                 api_key=token,
                 context=context,
                 original_image_name=image.name,
                 temp_dir=temp_dir,
-                smart_points_json=sp_json_str,
-                size_params=(effective_resolution, (image.size[0], image.size[1])),
-                model_name=model_name,
-                is_smart_points=has_sp,
-                background=background_param,
-                image_task=effective_task,
+                options=options,
             )
-            
-            # Start 60 FPS GPU turbulent aurora overlay in Image Editor (respects Preferences toggle)
-            from . import render_overlay
+
             render_overlay.start_overlay_main_thread(
-                final_image_path,
+                inputs["image_path"],
                 is_depth=False,
                 target_image_names={image.name},
                 match_render_result=False,
@@ -830,14 +778,13 @@ class NanoBananaOTApplyEdit(Operator):
 
             thread.start()
             print(f"[NANO BANANA] Edit thread started with model: {model_name}")
-            
-            # Clean up smart points after launching
-            if has_sp:
+
+            if cfg["has_sp"]:
                 props.smart_points.clear()
                 _sp.remove_draw_handler()
-            
+
             self.report({'INFO'}, "AI edit started in background...")
-            
+
         except Exception as e:
             from . import render_overlay
             render_overlay.stop_overlay()
@@ -845,7 +792,7 @@ class NanoBananaOTApplyEdit(Operator):
             props.status_text = f"Error: {str(e)}"
             self.report({'ERROR'}, f"Failed to start edit: {str(e)}")
             return {'CANCELLED'}
-        
+
         return {'FINISHED'}
     
     def _extract_inpaint_guide(self, image: bpy.types.Image, temp_dir: str) -> Optional[str]:
@@ -1083,61 +1030,99 @@ class NanoBananaOTLoadHistoryEdit(Operator):
     history_index: IntProperty()
     load_original: bpy.props.BoolProperty(default=False)
     
+    def _restore_smart_points(self, props, item):
+        """Restore Smart Points from a history item or disable Smart Points mode."""
+        props.smart_points.clear()
+        if not (hasattr(item, 'smart_points_json') and item.smart_points_json):
+            props.use_smart_points = False
+            _sp.remove_draw_handler()
+            return
+
+        try:
+            import json
+            sp_data = json.loads(item.smart_points_json)
+            if not sp_data:
+                return
+            props.use_smart_points = True
+            for pt_data in sp_data:
+                pt = props.smart_points.add()
+                pt.pos_x = pt_data.get("x", 0.5)
+                pt.pos_y = pt_data.get("y", 0.5)
+                pt.prompt = pt_data.get("prompt", "")
+                col = pt_data.get("color", [1, 0, 0, 1])
+                if len(col) == 4:
+                    pt.color = col
+                pt.number = len(props.smart_points)
+            if len(props.smart_points) > 0:
+                _sp.ensure_draw_handler()
+        except Exception as e:
+            print(f"[NANO BANANA] Failed to load smart points from history: {e}")
+
     def execute(self, context):
         props = context.window_manager.nano_banana_editor
-        
+
         if self.history_index < 0 or self.history_index >= len(props.edit_history):
             self.report({'ERROR'}, "Invalid history index")
             return {'CANCELLED'}
-        
+
         item = props.edit_history[self.history_index]
-        
-        # Load prompt
         props.edit_prompt = item.prompt
-        
-        # Load image
+
         target_image_name = item.original_image_name if self.load_original else item.image_name
-        
         if target_image_name and target_image_name in bpy.data.images:
             context.space_data.image = bpy.data.images[target_image_name]
-            self.report({'INFO'}, f"Loaded {'Original' if self.load_original else 'Result'} from {item.timestamp}")
+            label = 'Original' if self.load_original else 'Result'
+            self.report({'INFO'}, f"Loaded {label} from {item.timestamp}")
         else:
             self.report({'WARNING'}, f"Image {target_image_name} not found in memory")
-            
-        # Load smart points if available
-        props.smart_points.clear()
-        if hasattr(item, 'smart_points_json') and item.smart_points_json:
-            try:
-                import json
-                sp_data = json.loads(item.smart_points_json)
-                if sp_data:
-                    props.use_smart_points = True
-                    for pt_data in sp_data:
-                        pt = props.smart_points.add()
-                        pt.pos_x = pt_data.get("x", 0.5)
-                        pt.pos_y = pt_data.get("y", 0.5)
-                        pt.prompt = pt_data.get("prompt", "")
-                        
-                        col = pt_data.get("color", [1,0,0,1])
-                        if len(col) == 4:
-                            pt.color = col
-                        
-                        # Set number sequentially
-                        pt.number = len(props.smart_points)
-                    
-                    # Ensure draw handler is active if we restored points
-                    if len(props.smart_points) > 0:
-                        from . import smart_points as _sp
-                        _sp.ensure_draw_handler()
-            except Exception as e:
-                print(f"[NANO BANANA] Failed to load smart points from history: {e}")
-        else:
-            # If no smart points in this history, disable the mode
-            props.use_smart_points = False
-            from . import smart_points as _sp
-            _sp.remove_draw_handler()
-        
+
+        self._restore_smart_points(props, item)
         return {'FINISHED'}
+
+
+def _restore_render_image_settings(settings, old_media_type, saved_attrs):
+    """Restore saved scene render.image_settings fields."""
+    if old_media_type is not None and hasattr(settings, 'media_type'):
+        try:
+            settings.media_type = old_media_type
+        except TypeError:
+            pass
+    for attr, val in saved_attrs:
+        try:
+            setattr(settings, attr, val)
+        except TypeError:
+            pass
+
+
+def _save_render_as_png(image, scene, temp_path: str):
+    """Bake view transform to an 8-bit RGBA PNG while preserving scene settings."""
+    settings = scene.render.image_settings
+    old_media_type = getattr(settings, 'media_type', None)
+    saved_attrs = (
+        ('file_format', settings.file_format),
+        ('color_mode', settings.color_mode),
+        ('color_depth', settings.color_depth),
+    )
+    if hasattr(settings, 'media_type'):
+        settings.media_type = 'IMAGE'
+    settings.file_format = 'PNG'
+    settings.color_mode = 'RGBA'
+    settings.color_depth = '8'
+    try:
+        image.save_render(temp_path, scene=scene)
+    finally:
+        _restore_render_image_settings(settings, old_media_type, saved_attrs)
+
+
+def _cleanup_temp_if_packed(new_image, temp_path: str):
+    """Remove temporary PNG file only when Blender successfully packed the image."""
+    if new_image.packed_file:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+    else:
+        print(f"[NANO BANANA] Warning: Image not packed, keeping temp file: {temp_path}")
 
 
 class NanoBananaOTConvertRenderResult(Operator):
@@ -1145,85 +1130,88 @@ class NanoBananaOTConvertRenderResult(Operator):
     bl_idname = "nano_banana.convert_render_result"
     bl_label = "Convert Render Result"
     bl_options = {'REGISTER'}
-    
+
     def execute(self, context):
         sima = context.space_data
         if not sima or not sima.image:
             return {'CANCELLED'}
-            
+
         image = sima.image
         if image.type != 'RENDER_RESULT':
             self.report({'INFO'}, "Image is already editable")
             return {'FINISHED'}
-            
+
         try:
-            # Create temp file
             import tempfile
-            import os
             temp_path = os.path.join(tempfile.gettempdir(), f"render_convert_{int(time.time())}.png")
-            
-            # Save using current scene color management settings
-            # This "bakes" the view transform into the pixels, which is what we see on screen
-            # This is usually what users want when editing "what they see"
-            scene = context.scene
-            
-            # Store current settings
-            old_settings = scene.render.image_settings
-            old_media_type = getattr(old_settings, 'media_type', None)
-            old_format = old_settings.file_format
-            old_mode = old_settings.color_mode
-            old_depth = old_settings.color_depth
-            
-            # Force standard PNG settings
-            if hasattr(old_settings, 'media_type'):
-                old_settings.media_type = 'IMAGE'
-            old_settings.file_format = 'PNG'
-            old_settings.color_mode = 'RGBA'
-            old_settings.color_depth = '8'
-            
-            try:
-                image.save_render(temp_path, scene=scene)
-            finally:
-                # Restore settings
-                if old_media_type is not None and hasattr(old_settings, 'media_type'):
-                    try:
-                        old_settings.media_type = old_media_type
-                    except TypeError:
-                        pass
-                for attr, val in (
-                    ('file_format', old_format),
-                    ('color_mode', old_mode),
-                    ('color_depth', old_depth),
-                ):
-                    try:
-                        setattr(old_settings, attr, val)
-                    except TypeError:
-                        pass
-            
-            # Create new image
-            new_image_name = f"Editable_Render_{len(bpy.data.images)}"
+            _save_render_as_png(image, context.scene, temp_path)
+
             new_image = bpy.data.images.load(temp_path)
-            new_image.name = new_image_name
-            new_image.pack() # Pack into blend file
-            
-            # Clean up temp ONLY if packing was successful
-            if new_image.packed_file:
-                try:
-                    os.remove(temp_path)
-                except OSError:
-                    pass
-            else:
-                print(f"[NANO BANANA] Warning: Image not packed, keeping temp file: {temp_path}")
-            
-            # Switch editor to new image
+            new_image.name = f"Editable_Render_{len(bpy.data.images)}"
+            new_image.pack()
+            _cleanup_temp_if_packed(new_image, temp_path)
+
             sima.image = new_image
-            
             self.report({'INFO'}, f"Converted to {new_image.name}")
             return {'FINISHED'}
-            
+
         except Exception as e:
             self.report({'ERROR'}, f"Conversion failed: {str(e)}")
             return {'CANCELLED'}
+
+
+def _disable_unified_paint(ts, paint):
+    """Disable unified brush size/color on Blender 4.x and 5.0+."""
+    ups = getattr(paint, 'unified_paint_settings', None) or getattr(ts, 'unified_paint_settings', None)
+    if not ups:
+        return
+    try:
+        ups.use_unified_size = False
+        ups.use_unified_color = False
+    except Exception:
+        pass
+
+
+def _ensure_draw_brush(paint):
+    """Activate or assign the Draw brush across Blender 4.x and 5.0+."""
+    if paint.brush:
+        return
+    try:
+        bpy.ops.brush.asset_activate(
+            asset_library_type='ESSENTIALS',
+            relative_asset_identifier="brushes\\essentials_brushes-texture_paint.blend\\Brush\\Draw",
+        )
+        print("[NANO BANANA] Activated Draw brush via asset_activate")
+    except Exception as e1:
+        print(f"[NANO BANANA] asset_activate failed: {e1}")
+        try:
+            if 'Draw' in bpy.data.brushes:
+                paint.brush = bpy.data.brushes['Draw']
+                print("[NANO BANANA] Set Draw brush via direct assignment")
+        except Exception as e2:
+            print(f"[NANO BANANA] Direct brush assignment also failed: {e2}")
+
+
+def _configure_paint_brush(context, props):
+    """Configure Image Paint brush size, color, and strength."""
+    ts = context.tool_settings
+    paint = ts.image_paint
+    if not paint:
+        return
+    _disable_unified_paint(ts, paint)
+    _ensure_draw_brush(paint)
+
+    brush = paint.brush
+    if not brush:
+        print("[NANO BANANA] Warning: No brush available after setup")
+        return
+    try:
+        brush.size = props.brush_size
+        brush.color = (props.brush_color[0], props.brush_color[1], props.brush_color[2])
+        brush.strength = 1.0
+        print(f"[NANO BANANA] Brush configured: size={brush.size}, color={brush.color[:]}")
+    except Exception as e:
+        print(f"[NANO BANANA] Could not set brush properties: {e}")
 
 
 class NanoBananaOTSwitchToPaint(Operator):
@@ -1231,85 +1219,27 @@ class NanoBananaOTSwitchToPaint(Operator):
     bl_idname = "nano_banana.switch_to_paint"
     bl_label = "Start Paint"
     bl_options = {'REGISTER'}
-    
+
     def execute(self, context):
         props = context.window_manager.nano_banana_editor
         sima = context.space_data
-        
+
         if not sima or not sima.image:
             self.report({'ERROR'}, MSG_NO_IMAGE)
             return {'CANCELLED'}
-        
+
         image = sima.image
-        
-        # Check if image is Render Result - cannot paint on it directly
         if image.type == 'RENDER_RESULT':
             self.report({'INFO'}, "Converting Render Result to editable image...")
-            # Call our robust conversion operator
             bpy.ops.nano_banana.convert_render_result()
-            # Update reference to new image
-            if sima.image != image:
-                image = sima.image
-            else:
-                # Conversion failed or cancelled
+            if sima.image == image:
                 return {'CANCELLED'}
-        
+
         try:
-            # Switch to Paint mode
             sima.mode = 'PAINT'
-            
-            # Setup brush
-            ts = context.tool_settings
-            paint = ts.image_paint
-            
-            if paint:
-                # Blender 5.0: unified_paint_settings is on Paint struct
-                # Blender 4.x: unified_paint_settings is on tool_settings
-                ups = getattr(paint, 'unified_paint_settings', None)
-                if ups is None:
-                    ups = getattr(ts, 'unified_paint_settings', None)
-                
-                if ups:
-                    try:
-                        ups.use_unified_size = False
-                        ups.use_unified_color = False
-                    except Exception:
-                        pass
-                
-                # Try to ensure we have a brush
-                if not paint.brush:
-                    # Blender 5.0: paint.brush is readonly, use asset_activate
-                    try:
-                        bpy.ops.brush.asset_activate(
-                            asset_library_type='ESSENTIALS',
-                            relative_asset_identifier="brushes\\essentials_brushes-texture_paint.blend\\Brush\\Draw"
-                        )
-                        print("[NANO BANANA] Activated Draw brush via asset_activate")
-                    except Exception as e1:
-                        print(f"[NANO BANANA] asset_activate failed: {e1}")
-                        # Blender 4.x fallback: direct assignment
-                        try:
-                            if 'Draw' in bpy.data.brushes:
-                                paint.brush = bpy.data.brushes['Draw']
-                                print("[NANO BANANA] Set Draw brush via direct assignment")
-                        except Exception as e2:
-                            print(f"[NANO BANANA] Direct brush assignment also failed: {e2}")
-                
-                brush = paint.brush
-                if brush:
-                    try:
-                        brush.size = props.brush_size
-                        brush.color = (props.brush_color[0], props.brush_color[1], props.brush_color[2])
-                        brush.strength = 1.0
-                        print(f"[NANO BANANA] Brush configured: size={brush.size}, color={brush.color[:]}")
-                    except Exception as e:
-                        print(f"[NANO BANANA] Could not set brush properties: {e}")
-                else:
-                    print("[NANO BANANA] Warning: No brush available after setup")
-            
+            _configure_paint_brush(context, props)
             self.report({'INFO'}, "Draw mode")
             return {'FINISHED'}
-            
         except Exception as e:
             self.report({'ERROR'}, f"Failed: {str(e)}")
             return {'CANCELLED'}
@@ -1559,7 +1489,7 @@ classes = (
     *_sp.classes,            # SmartPointItem MUST be registered before ImageEditorProperties
     EditHistoryItem,
     ImageEditorProperties,
-    NANO_BANANA_PT_ImageEditor,
+    NanoBananaPTImageEditor,
     NanoBananaCopyPrompt,
     NanoBananaOTApplyEdit,
     NanoBananaOTFinalizeComposite,

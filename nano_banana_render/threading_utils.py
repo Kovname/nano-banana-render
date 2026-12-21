@@ -72,6 +72,26 @@ def redraw_all_areas():
         for area in window.screen.areas:
             area.tag_redraw()
 
+def _assign_image_to_editor_space(space, area, image, mode=None) -> None:
+    space.image = image
+    if getattr(image, 'channels', 3) == 4 and hasattr(space, 'display_channels'):
+        space.display_channels = 'COLOR_ALPHA'
+    if mode:
+        space.mode = mode
+    area.tag_redraw()
+
+
+def _set_image_in_area(area, image, mode='VIEW') -> bool:
+    if area.type != 'IMAGE_EDITOR':
+        return False
+    switched = False
+    for space in area.spaces:
+        if space.type == 'IMAGE_EDITOR':
+            _assign_image_to_editor_space(space, area, image, mode=mode)
+            switched = True
+    return switched
+
+
 def set_image_in_all_editors(image, mode='VIEW'):
     """Set the given image in all Image Editor spaces.
     Returns True if at least one editor was updated.
@@ -79,17 +99,32 @@ def set_image_in_all_editors(image, mode='VIEW'):
     switched = False
     for window in bpy.context.window_manager.windows:
         for area in window.screen.areas:
-            if area.type == 'IMAGE_EDITOR':
-                for space in area.spaces:
-                    if space.type == 'IMAGE_EDITOR':
-                        space.image = image
-                        if getattr(image, 'channels', 3) == 4 and hasattr(space, 'display_channels'):
-                            space.display_channels = 'COLOR_ALPHA'
-                        if mode:
-                            space.mode = mode
-                        area.tag_redraw()
-                        switched = True
+            if _set_image_in_area(area, image, mode=mode):
+                switched = True
     return switched
+
+
+def _convert_area_to_image_editor(area, image) -> bool:
+    area.type = 'IMAGE_EDITOR'
+    for space in area.spaces:
+        if space.type == 'IMAGE_EDITOR':
+            space.image = image
+            area.tag_redraw()
+            return True
+    return False
+
+
+def _open_image_in_new_window(image) -> bool:
+    try:
+        bpy.ops.wm.window_new()
+        new_window = bpy.context.window_manager.windows[-1]
+        for area in new_window.screen.areas:
+            if area.type != 'IMAGE_EDITOR' and _convert_area_to_image_editor(area, image):
+                return True
+    except Exception:
+        pass
+    return False
+
 
 def ensure_image_editor_visible(image):
     """Ensure an Image Editor is visible showing the given image.
@@ -98,53 +133,42 @@ def ensure_image_editor_visible(image):
     # 1. Try existing editors
     if set_image_in_all_editors(image):
         return True
-        
+
     # 2. Try to open new window
-    try:
-        bpy.ops.wm.window_new()
-        new_window = bpy.context.window_manager.windows[-1]
-        for area in new_window.screen.areas:
-            if area.type != 'IMAGE_EDITOR':
-                area.type = 'IMAGE_EDITOR'
-                for space in area.spaces:
-                    if space.type == 'IMAGE_EDITOR':
-                        space.image = image
-                        area.tag_redraw()
-                        return True
-    except Exception:
-        pass
-        
+    if _open_image_in_new_window(image):
+        return True
+
     # 3. Last resort: Convert safe area in current window
-    SAFE_AREAS = ['TEXT_EDITOR', 'CONSOLE', 'INFO', 'FILE_BROWSER']
+    safe_areas = ('TEXT_EDITOR', 'CONSOLE', 'INFO', 'FILE_BROWSER')
     for area in bpy.context.screen.areas:
-        if area.type in SAFE_AREAS:
-            area.type = 'IMAGE_EDITOR'
-            for space in area.spaces:
-                if space.type == 'IMAGE_EDITOR':
-                    space.image = image
-                    area.tag_redraw()
-                    return True
+        if area.type in safe_areas and _convert_area_to_image_editor(area, image):
+            return True
     return False
+
+
+def _redraw_status_areas() -> None:
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type in ('VIEW_3D', 'PROPERTIES'):
+                area.tag_redraw()
+
+
+def _apply_render_status(scene, status_text: str, is_rendering: Optional[bool]) -> None:
+    try:
+        if not hasattr(scene, 'gemini_render'):
+            return
+        props = scene.gemini_render
+        props.status_text = status_text
+        if is_rendering is not None:
+            props.is_rendering = is_rendering
+        _redraw_status_areas()
+    except Exception as e:
+        print(f"[GEMINI] Error updating status: {e}")
+
 
 def update_render_status(scene, status_text: str, is_rendering: bool = None) -> None:
     """Update render status in UI (thread-safe)."""
-    def _update():
-        try:
-            if hasattr(scene, 'gemini_render'):
-                props = scene.gemini_render
-                props.status_text = status_text
-                if is_rendering is not None:
-                    props.is_rendering = is_rendering
-                
-                # Force redraw
-                for window in bpy.context.window_manager.windows:
-                    for area in window.screen.areas:
-                        if area.type in ('VIEW_3D', 'PROPERTIES'):
-                            area.tag_redraw()
-        except Exception as e:
-            print(f"[GEMINI] Error updating status: {e}")
-    
-    execute_in_main_thread(_update)
+    execute_in_main_thread(_apply_render_status, scene, status_text, is_rendering)
 
 
 def _save_from_pixels(reference_image, temp_path) -> bool:
@@ -245,130 +269,133 @@ def save_reference_image_temp(scene) -> Optional[str]:
         print(f"[GEMINI] Error saving reference image: {e}")
         return None
 
+def _save_permanent_history_image(temp_path: str):
+    """Copy rendered PNG to persistent history folder and load/pack into Blender."""
+    import datetime
+    import os
+    import shutil
+    import tempfile
+
+    timestamp_str = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    permanent_name = f"AI_Result_{timestamp_str}"
+
+    permanent_dir = os.path.join(tempfile.gettempdir(), "nano_banana_history")
+    os.makedirs(permanent_dir, exist_ok=True)
+    permanent_path = os.path.join(permanent_dir, f"{permanent_name}.png")
+
+    shutil.copy2(temp_path, permanent_path)
+    print(f"[GEMINI] Saved permanent copy: {permanent_path}")
+
+    if permanent_name in bpy.data.images:
+        bpy.data.images.remove(bpy.data.images[permanent_name])
+
+    permanent_image = bpy.data.images.load(permanent_path)
+    permanent_image.name = permanent_name
+
+    try:
+        permanent_image.pack()
+    except Exception as e:
+        print(f"[GEMINI] Warning: Could not pack history image: {e}")
+
+    permanent_image.use_fake_user = True
+    print(f"[GEMINI] Saved permanent image for history: {permanent_name}")
+    return permanent_image, permanent_path
+
+
+def _load_main_and_render_result(temp_path: str, image_name: str) -> None:
+    """Load temp PNG into Blender datablock and update 'Render Result' + editors."""
+    if image_name in bpy.data.images:
+        bpy.data.images.remove(bpy.data.images[image_name])
+
+    img = bpy.data.images.load(temp_path)
+    img.name = image_name
+
+    render_result = bpy.data.images.get('Render Result')
+    if render_result:
+        bpy.data.images.remove(render_result)
+
+    render_result = img.copy()
+    render_result.name = 'Render Result'
+
+    try:
+        render_result.pack()
+    except Exception:
+        pass
+
+    ensure_image_editor_visible(render_result)
+
+
+def _trim_render_history(props, max_items: int = 10) -> None:
+    while len(props.render_history) > max_items:
+        oldest = props.render_history[0]
+        if oldest.image_name in bpy.data.images:
+            bpy.data.images.remove(bpy.data.images[oldest.image_name])
+        props.render_history.remove(0)
+
+
+def _append_render_history(user_prompt: str, permanent_image, permanent_path: str) -> None:
+    try:
+        scene = bpy.context.scene
+        if not hasattr(scene, 'gemini_render'):
+            return
+
+        props = scene.gemini_render
+        history_item = props.render_history.add()
+        history_item.prompt = user_prompt
+        history_item.image_name = permanent_image.name
+        if hasattr(history_item, 'filepath'):
+            history_item.filepath = permanent_path
+
+        if props.use_style_reference and props.style_reference_image:
+            history_item.style_reference_used = True
+            history_item.style_reference_name = props.style_reference_image.name
+            history_item.style_reference_thumbnail = ""
+        else:
+            history_item.style_reference_used = False
+
+        import datetime
+        history_item.timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        history_item.thumbnail_name = ""
+
+        _trim_render_history(props, max_items=10)
+        print(f"[GEMINI] History saved: {permanent_image.name}, total: {len(props.render_history)}")
+    except Exception as e:
+        print(f"[GEMINI] Failed to save to history: {e}")
+        import traceback
+        print(f"[GEMINI] History error traceback: {traceback.format_exc()}")
+
+
+def _load_result_image_main(image_data: bytes, image_name: str, user_prompt: str) -> None:
+    try:
+        import os
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
+            f.write(image_data)
+            temp_path = f.name
+
+        try:
+            permanent_path = None
+            permanent_image_for_history = None
+            if user_prompt:
+                permanent_image_for_history, permanent_path = _save_permanent_history_image(temp_path)
+
+            _load_main_and_render_result(temp_path, image_name)
+
+            if user_prompt and permanent_image_for_history:
+                _append_render_history(user_prompt, permanent_image_for_history, permanent_path)
+        finally:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+    except Exception as e:
+        print(f"Error loading result image: {e}")
+
+
 def load_result_image(image_data: bytes, image_name: str = "AI_Result", user_prompt: str = "") -> None:
     """Load result image into Blender and save to history (thread-safe)."""
-    def _load_image():
-        try:
-            import tempfile
-            import os
-            
-            # Save to temporary file
-            with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
-                f.write(image_data)
-                temp_path = f.name
-            
-            try:
-                # For history: save a PERMANENT copy that won't be deleted
-                permanent_path = None
-                permanent_image_for_history = None
-                
-                if user_prompt:
-                    import datetime
-                    timestamp_str = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-                    permanent_name = f"AI_Result_{timestamp_str}"
-                    
-                    # Save to a stable location (Blender temp dir)
-                    permanent_dir = os.path.join(tempfile.gettempdir(), "nano_banana_history")
-                    os.makedirs(permanent_dir, exist_ok=True)
-                    permanent_path = os.path.join(permanent_dir, f"{permanent_name}.png")
-                    
-                    import shutil
-                    shutil.copy2(temp_path, permanent_path)
-                    print(f"[GEMINI] Saved permanent copy: {permanent_path}")
-                    
-                    # Load the PERMANENT copy into Blender (not the temp file)
-                    if permanent_name in bpy.data.images:
-                        bpy.data.images.remove(bpy.data.images[permanent_name])
-                    
-                    permanent_image_for_history = bpy.data.images.load(permanent_path)
-                    permanent_image_for_history.name = permanent_name
-                    
-                    # Pack into blend file so it survives even if file is deleted
-                    try:
-                        permanent_image_for_history.pack()
-                    except Exception as e:
-                        print(f"[GEMINI] Warning: Could not pack history image: {e}")
-                    
-                    permanent_image_for_history.use_fake_user = True
-                    print(f"[GEMINI] Saved permanent image for history: {permanent_name}")
-                
-                # Load main image from temp file
-                if image_name in bpy.data.images:
-                    bpy.data.images.remove(bpy.data.images[image_name])
-                
-                img = bpy.data.images.load(temp_path)
-                img.name = image_name
-                
-                # Create Render Result copy
-                render_result = bpy.data.images.get('Render Result')
-                if render_result:
-                    bpy.data.images.remove(render_result)
-                
-                render_result = img.copy()
-                render_result.name = 'Render Result'
-                
-                # Pack the render result too
-                try:
-                    render_result.pack()
-                except Exception:
-                    pass
-                
-                # Update Image Editors and ensure one is visible
-                ensure_image_editor_visible(render_result)
-                
-                # Add to render history
-                if user_prompt and permanent_image_for_history:
-                    try:
-                        scene = bpy.context.scene
-                        
-                        if hasattr(scene, 'gemini_render'):
-                            props = scene.gemini_render
-                            
-                            # Create history entry
-                            history_item = props.render_history.add()
-                            history_item.prompt = user_prompt
-                            history_item.image_name = permanent_image_for_history.name
-                            if hasattr(history_item, 'filepath'):
-                                history_item.filepath = permanent_path
-                            
-                            # Save style reference info if used
-                            if props.use_style_reference and props.style_reference_image:
-                                history_item.style_reference_used = True
-                                history_item.style_reference_name = props.style_reference_image.name
-                                history_item.style_reference_thumbnail = ""
-                            else:
-                                history_item.style_reference_used = False
-                            
-                            # Add timestamp
-                            import datetime
-                            history_item.timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            history_item.thumbnail_name = ""
-                            
-                            # Keep only last 10 renders
-                            while len(props.render_history) > 10:
-                                oldest = props.render_history[0]
-                                if oldest.image_name in bpy.data.images:
-                                    bpy.data.images.remove(bpy.data.images[oldest.image_name])
-                                props.render_history.remove(0)
-                            
-                            print(f"[GEMINI] History saved: {permanent_image_for_history.name}, total: {len(props.render_history)}")
-                        
-                    except Exception as e:
-                        print(f"[GEMINI] Failed to save to history: {e}")
-                        import traceback
-                        print(f"[GEMINI] History error traceback: {traceback.format_exc()}")
-                
-            finally:
-                # Clean up temporary file (permanent copy was already made)
-                try:
-                    os.unlink(temp_path)
-                except OSError:
-                    pass
-                    
-        except Exception as e:
-            print(f"Error loading result image: {e}")
-    
-    execute_in_main_thread(_load_image)
+    execute_in_main_thread(_load_result_image_main, image_data, image_name, user_prompt)
 
 
 class APIThread(threading.Thread):
@@ -506,6 +533,19 @@ class APIThread(threading.Thread):
                 print(f"[GEMINI] Cleanup warning: {cleanup_error}")
             print("[GEMINI] APIThread finished")
 
+def _compute_scene_resolution(scene, props) -> tuple[int, int]:
+    """Compute target AI output width/height matching scene aspect ratio."""
+    base = int(props.resolution) if props else 1024
+    render = scene.render
+    scene_aspect = render.resolution_x / render.resolution_y
+    if scene_aspect >= 1.0:
+        width, height = base, int(base / scene_aspect)
+    else:
+        width, height = int(base * scene_aspect), base
+    print(f"[GEMINI] Using resolution: {width}x{height} (aspect from scene: {render.resolution_x}x{render.resolution_y})")
+    return width, height
+
+
 class FullRenderThread(threading.Thread):
     """Background thread for full render pipeline with proper context handling"""
     
@@ -528,13 +568,93 @@ class FullRenderThread(threading.Thread):
         """Request thread to stop"""
         print("[GEMINI] Stop requested for FullRenderThread")
         self._stop_event.set()
+
+    def _run_mist_render_main(self, mist_start: float, mist_depth: float, mist_falloff: str, state: dict) -> None:
+        try:
+            state["depth_path"] = self.depth_renderer.render_depth_map_mist(
+                self.scene, mist_start, mist_depth, mist_falloff
+            )
+            state["result"] = "success"
+            print(f"[GEMINI] Mist depth render completed: {state['depth_path']}")
+        except Exception as e:
+            state["result"] = f"error: {str(e)}"
+            print(f"[GEMINI] Mist render error in main thread: {str(e)}")
+
+    def _run_eevee_render_main(self, state: dict) -> None:
+        try:
+            state["depth_path"] = self.depth_renderer.render_regular_eevee(self.scene)
+            state["result"] = "success"
+            print(f"[GEMINI] Regular Eevee render completed: {state['depth_path']}")
+        except Exception as e:
+            state["result"] = f"error: {str(e)}"
+            print(f"[GEMINI] Eevee render error in main thread: {str(e)}")
+
+    def _schedule_main_thread_render(self, props, render_mode: str, state: dict) -> None:
+        if render_mode == 'DEPTH':
+            print("[GEMINI] Using DEPTH MAP (Mist) mode...")
+            mist_start = props.mist_start if props else 5.0
+            mist_depth = props.mist_depth if props else 25.0
+            mist_falloff = props.mist_falloff if props and hasattr(props, 'mist_falloff') else 'LINEAR'
+            print("[GEMINI] Executing mist render in main thread for safety...")
+            execute_in_main_thread(
+                self._run_mist_render_main, mist_start, mist_depth, mist_falloff, state
+            )
+        else:
+            print("[GEMINI] Using REGULAR RENDER (Eevee) mode...")
+            print("[GEMINI] Executing regular Eevee render in main thread...")
+            execute_in_main_thread(self._run_eevee_render_main, state)
+
+    def _wait_for_render_result(self, state: dict, timeout: int = 180) -> Optional[str]:
+        import time
+
+        elapsed = 0
+        while state["result"] is None and elapsed < timeout and not self._stop_event.is_set():
+            time.sleep(0.1)
+            elapsed += 0.1
+
+        if self._stop_event.is_set():
+            print("[GEMINI] Stopped during mist render")
+            return None
+
+        render_result = state["result"]
+        if render_result is None:
+            raise RuntimeError("Mist render timeout - took longer than 3 minutes")
+        if render_result.startswith("error:"):
+            raise RuntimeError(f"Mist render failed: {render_result[7:]}")
+
+        depth_path = state["depth_path"]
+        if not depth_path:
+            raise RuntimeError("No depth path returned from mist render")
+        return depth_path
+
+    def _generate_and_cleanup(self, depth_path: str, render_mode: str, width: int, height: int) -> bytes:
+        reference_path = save_reference_image_temp(self.scene)
+        is_color_render = (render_mode == 'EEVEE')
+        try:
+            image_data, _ = self.api_client.generate_image(
+                depth_path, self.user_prompt, reference_path, is_color_render, width=width, height=height
+            )
+            print(f"[GEMINI] AI response received, image size: {len(image_data)} bytes")
+            return image_data
+        finally:
+            if reference_path:
+                try:
+                    import os
+                    os.unlink(reference_path)
+                    print("[GEMINI] Reference temp file cleaned up")
+                except OSError:
+                    pass
+            try:
+                self.depth_renderer.cleanup_temp_files()
+                print("[GEMINI] Depth temp files cleaned up after API usage")
+            except Exception as cleanup_error:
+                print(f"[GEMINI] Depth cleanup warning: {cleanup_error}")
     
     def run(self):
         """Main thread execution with proper context override"""
         print("[GEMINI] FullRenderThread starting execution...")
         
         try:
-            # Update status
             print("[GEMINI] Step 1: Updating status to 'rendering depth'")
             update_render_status(self.scene, "Rendering depth map...", True)
             
@@ -542,130 +662,31 @@ class FullRenderThread(threading.Thread):
                 print("[GEMINI] Stopped before depth render")
                 return
             
-            # Get render mode from scene properties
             props = self.scene.gemini_render if hasattr(self.scene, 'gemini_render') else None
             render_mode = props.render_mode if props and hasattr(props, 'render_mode') else 'DEPTH'
             
-            # Execute render based on mode
-            render_result = None
-            depth_path = None
-            
-            if render_mode == 'DEPTH':
-                # Depth Map (Mist) Mode
-                print("[GEMINI] Using DEPTH MAP (Mist) mode...")
-                
-                mist_start = props.mist_start if props else 5.0
-                mist_depth = props.mist_depth if props else 25.0
-                mist_falloff = props.mist_falloff if props and hasattr(props, 'mist_falloff') else 'LINEAR'
-                
-                def _do_safe_mist_render():
-                    nonlocal render_result, depth_path
-                    try:
-                        depth_path = self.depth_renderer.render_depth_map_mist(
-                            self.scene, mist_start, mist_depth, mist_falloff
-                        )
-                        render_result = "success"
-                        print(f"[GEMINI] Mist depth render completed: {depth_path}")
-                        
-                    except Exception as e:
-                        render_result = f"error: {str(e)}"
-                        print(f"[GEMINI] Mist render error in main thread: {str(e)}")
-                
-                # Execute mist render in main thread
-                print("[GEMINI] Executing mist render in main thread for safety...")
-                execute_in_main_thread(_do_safe_mist_render)
-                
-            else:
-                # Regular Eevee Render Mode
-                print("[GEMINI] Using REGULAR RENDER (Eevee) mode...")
-                
-                def _do_safe_eevee_render():
-                    nonlocal render_result, depth_path
-                    try:
-                        # Use regular render method
-                        depth_path = self.depth_renderer.render_regular_eevee(self.scene)
-                        render_result = "success"
-                        print(f"[GEMINI] Regular Eevee render completed: {depth_path}")
-                        
-                    except Exception as e:
-                        render_result = f"error: {str(e)}"
-                        print(f"[GEMINI] Eevee render error in main thread: {str(e)}")
-                
-                # Execute eevee render in main thread
-                print("[GEMINI] Executing regular Eevee render in main thread...")
-                execute_in_main_thread(_do_safe_eevee_render)
-            
-            # Wait for render completion
-            import time
-            timeout = 180  # 3 minutes timeout for mist render
-            elapsed = 0
-            while render_result is None and elapsed < timeout and not self._stop_event.is_set():
-                time.sleep(0.1)
-                elapsed += 0.1
-            
-            if self._stop_event.is_set():
-                print("[GEMINI] Stopped during mist render")
+            state = {"result": None, "depth_path": None}
+            self._schedule_main_thread_render(props, render_mode, state)
+            depth_path = self._wait_for_render_result(state)
+            if depth_path is None:
                 return
             
-            if render_result is None:
-                raise RuntimeError("Mist render timeout - took longer than 3 minutes")
-            elif render_result.startswith("error:"):
-                raise RuntimeError(f"Mist render failed: {render_result[7:]}")
-            
-            if not depth_path:
-                raise RuntimeError("No depth path returned from mist render")
-            
-            # Continue with AI processing
             print("[GEMINI] Step 2: Sending to Gemini AI...")
             update_render_status(self.scene, "Sending to AI...", True)
             
-            # Check for reference image
-            reference_path = save_reference_image_temp(self.scene)
-            
-            # Determine if using color render mode
-            is_color_render = (render_mode == 'EEVEE')
-            
-            # Get resolution with aspect ratio from scene
-            base = int(props.resolution) if props else 1024
-            render = self.scene.render
-            scene_aspect = render.resolution_x / render.resolution_y
-            if scene_aspect >= 1.0:
-                width, height = base, int(base / scene_aspect)
-            else:
-                width, height = int(base * scene_aspect), base
-            print(f"[GEMINI] Using resolution: {width}x{height} (aspect from scene: {render.resolution_x}x{render.resolution_y})")
-            
-            try:
-                image_data, _ = self.api_client.generate_image(depth_path, self.user_prompt, reference_path, is_color_render, width=width, height=height)
-                print(f"[GEMINI] AI response received, image size: {len(image_data)} bytes")
-            finally:
-                # Clean up reference temp file
-                if reference_path:
-                    try:
-                        import os
-                        os.unlink(reference_path)
-                        print("[GEMINI] Reference temp file cleaned up")
-                    except OSError:
-                        pass
-                        
-                # CRITICAL: Clean up depth temp files after API usage
-                try:
-                    self.depth_renderer.cleanup_temp_files()
-                    print("[GEMINI] Depth temp files cleaned up after API usage")
-                except Exception as cleanup_error:
-                    print(f"[GEMINI] Depth cleanup warning: {cleanup_error}")
+            width, height = _compute_scene_resolution(self.scene, props)
+            image_data = self._generate_and_cleanup(depth_path, render_mode, width, height)
             
             if self._stop_event.is_set():
                 print("[GEMINI] Stopped after AI response")
                 return
             
-            # Load result
             print("[GEMINI] Step 3: Loading result into Blender...")
             update_render_status(self.scene, "📥 Loading result...", True)
-            print(f"[GEMINI] About to call load_result_image with user_prompt: '{self.user_prompt}' (length: {len(self.user_prompt) if self.user_prompt else 0})")
+            prompt_len = len(self.user_prompt) if self.user_prompt else 0
+            print(f"[GEMINI] About to call load_result_image with user_prompt: '{self.user_prompt}' (length: {prompt_len})")
             load_result_image(image_data, "Gemini_AI_Result", self.user_prompt)
             
-            # Success
             print("🎉 [GEMINI] AI render completed successfully!")
             update_render_status(self.scene, "AI render completed successfully!", False)
             

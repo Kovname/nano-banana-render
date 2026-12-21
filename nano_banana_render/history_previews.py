@@ -54,6 +54,30 @@ def _process_queue():
     _timer_registered = False
     return None
 
+def _get_native_preview_icon_id(fallback_image_name):
+    """Return Blender's native preview icon_id if image is loaded in memory, else None."""
+    if not fallback_image_name or fallback_image_name not in bpy.data.images:
+        return None
+    img = bpy.data.images[fallback_image_name]
+    try:
+        preview = img.preview_ensure()
+        if preview:
+            return preview.icon_id
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_fallback_filepath(filepath, fallback_image_name):
+    """Resolve filepath from Blender image datablock when filepath is empty."""
+    if filepath or not fallback_image_name or fallback_image_name not in bpy.data.images:
+        return filepath
+    img = bpy.data.images[fallback_image_name]
+    if img.filepath:
+        return bpy.path.abspath(img.filepath)
+    return filepath
+
+
 def get_preview_icon_id_safe(filepath, fallback_image_name=""):
     """
     Returns the icon_id for the given filepath safely.
@@ -61,38 +85,29 @@ def get_preview_icon_id_safe(filepath, fallback_image_name=""):
     If filepath is empty, tries to find the file via bpy.data.images[fallback_image_name].
     If not loaded, queues it for background loading and returns 0.
     """
-    global custom_icons, _load_queue, _timer_registered
-    
+    global _timer_registered
+
     # 1. Native Blender Preview (Best and fastest method if image is in memory)
-    if fallback_image_name and fallback_image_name in bpy.data.images:
-        img = bpy.data.images[fallback_image_name]
-        try:
-            preview = img.preview_ensure()
-            if preview:
-                return preview.icon_id
-        except Exception:
-            pass
-            
+    native_id = _get_native_preview_icon_id(fallback_image_name)
+    if native_id is not None:
+        return native_id
+
     if not custom_icons:
         return 0
-        
+
     # 2. Fallback to Blender's internal image filepath if needed
-    if not filepath and fallback_image_name and fallback_image_name in bpy.data.images:
-        img = bpy.data.images[fallback_image_name]
-        if img.filepath:
-            filepath = bpy.path.abspath(img.filepath)
-            
+    filepath = _resolve_fallback_filepath(filepath, fallback_image_name)
     if not filepath:
         return 0
-        
+
     # 3. Use our custom external file loader queue
     if filepath in custom_icons:
         return custom_icons[filepath].icon_id
-        
+
     if os.path.exists(filepath):
         _load_queue.add(filepath)
         if not _timer_registered:
             bpy.app.timers.register(_process_queue, first_interval=0.1)
             _timer_registered = True
-            
+
     return 0

@@ -820,6 +820,54 @@ def _get_reveal_uniform() -> float:
     return float(_state["reveal_progress"])
 
 
+def _resolve_active_image_editor_region(context):
+    area = getattr(context, "area", None)
+    if not area or area.type != _IMAGE_EDITOR:
+        return None
+    space = getattr(context, "space_data", None)
+    if not space or space.type != _IMAGE_EDITOR:
+        space = next((s for s in area.spaces if s.type == _IMAGE_EDITOR), None)
+    if not space or not _matches_target_image(getattr(space, "image", None)):
+        return None
+    region = getattr(context, "region", None)
+    if not region or region.type != "WINDOW":
+        region = next((r for r in area.regions if r.type == "WINDOW"), None)
+    return region
+
+
+def _bind_and_draw_overlay(shader, quad_batch, region, params: dict, vol_tex, before_tex, after_tex) -> None:
+    x0, y0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
+    x1, y1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
+    rect_w = float(x1 - x0)
+    rect_h = float(y1 - y0)
+    if abs(rect_w) < 2.0 or abs(rect_h) < 2.0:
+        return
+
+    mvp = gpu.matrix.get_projection_matrix() @ gpu.matrix.get_model_view_matrix()
+    reveal_val = _get_reveal_uniform()
+    has_after = bool(_state["has_after_texture"] and after_tex is not None)
+
+    gpu.state.blend_set("NONE" if (reveal_val < -0.5 or has_after) else "ALPHA_PREMULT")
+    shader.bind()
+    shader.uniform_float("u_mvp", mvp)
+    shader.uniform_float("u_rect_origin", (float(x0), float(y0)))
+    shader.uniform_float("u_rect_size", (rect_w, rect_h))
+    shader.uniform_float("u_time", float(time.perf_counter() - _state["start_time"]))
+    shader.uniform_float("u_reveal", reveal_val)
+    shader.uniform_float("u_has_after", 1.0 if has_after else 0.0)
+    shader.uniform_float("u_debug_view", float(params["debug_view"]))
+    shader.uniform_float("u_depth_warp", float(params["depth_warp"]))
+    shader.uniform_float("u_foreground_bias", float(params["foreground_bias"]))
+    shader.uniform_float("u_dot_scale", float(params["dot_scale"]))
+    shader.uniform_float("u_dispersion", float(params["dispersion"]))
+    shader.uniform_float("u_effect_opacity", float(params["effect_opacity"]))
+    shader.uniform_sampler("u_volume_map", vol_tex)
+    shader.uniform_sampler("u_before", before_tex)
+    shader.uniform_sampler("u_after", after_tex if has_after else before_tex)
+    quad_batch.draw(shader)
+    gpu.state.blend_set("NONE")
+
+
 def _draw_callback():
     if not _state["active"]:
         return
@@ -828,24 +876,7 @@ def _draw_callback():
     if params["debug_view"] in (0, 3) and params["effect_opacity"] <= 0.001 and _state["reveal_mode"] != 2:
         return
 
-    context = bpy.context
-    area = getattr(context, "area", None)
-    if not area or area.type != _IMAGE_EDITOR:
-        return
-
-    space = getattr(context, "space_data", None)
-    if not space or space.type != _IMAGE_EDITOR:
-        space = next((s for s in area.spaces if s.type == _IMAGE_EDITOR), None)
-    if not space:
-        return
-
-    img = getattr(space, "image", None)
-    if not _matches_target_image(img):
-        return
-
-    region = getattr(context, "region", None)
-    if not region or region.type != "WINDOW":
-        region = next((r for r in area.regions if r.type == "WINDOW"), None)
+    region = _resolve_active_image_editor_region(bpy.context)
     if not region:
         return
 
@@ -854,57 +885,35 @@ def _draw_callback():
         if vol_tex is None or before_tex is None:
             return
         shader, quad_batch = _ensure_shader_and_batch()
-
-        x0, y0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
-        x1, y1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
-        rect_w = float(x1 - x0)
-        rect_h = float(y1 - y0)
-        if abs(rect_w) < 2.0 or abs(rect_h) < 2.0:
-            return
-
-        mvp = gpu.matrix.get_projection_matrix() @ gpu.matrix.get_model_view_matrix()
-        reveal_val = _get_reveal_uniform()
-        has_after = bool(_state["has_after_texture"] and after_tex is not None)
-
-        gpu.state.blend_set("NONE" if (reveal_val < -0.5 or has_after) else "ALPHA_PREMULT")
-        shader.bind()
-        shader.uniform_float("u_mvp", mvp)
-        shader.uniform_float("u_rect_origin", (float(x0), float(y0)))
-        shader.uniform_float("u_rect_size", (rect_w, rect_h))
-        shader.uniform_float("u_time", float(time.perf_counter() - _state["start_time"]))
-        shader.uniform_float("u_reveal", reveal_val)
-        shader.uniform_float("u_has_after", 1.0 if has_after else 0.0)
-        shader.uniform_float("u_debug_view", float(params["debug_view"]))
-        shader.uniform_float("u_depth_warp", float(params["depth_warp"]))
-        shader.uniform_float("u_foreground_bias", float(params["foreground_bias"]))
-        shader.uniform_float("u_dot_scale", float(params["dot_scale"]))
-        shader.uniform_float("u_dispersion", float(params["dispersion"]))
-        shader.uniform_float("u_effect_opacity", float(params["effect_opacity"]))
-        shader.uniform_sampler("u_volume_map", vol_tex)
-        shader.uniform_sampler("u_before", before_tex)
-        shader.uniform_sampler("u_after", after_tex if has_after else before_tex)
-        quad_batch.draw(shader)
-        gpu.state.blend_set("NONE")
+        _bind_and_draw_overlay(shader, quad_batch, region, params, vol_tex, before_tex, after_tex)
     except Exception as exc:
         print(f"[NANO BANANA] GPU overlay draw skipped: {exc}")
+
+
+def _iter_image_editor_areas():
+    wm = bpy.context.window_manager
+    if not wm:
+        return
+    for win in wm.windows:
+        for area in win.screen.areas:
+            if area.type == _IMAGE_EDITOR:
+                yield area
+
+
+def _tag_matching_editor_window_regions(area) -> None:
+    space = next((s for s in area.spaces if s.type == _IMAGE_EDITOR), None)
+    if space is None or not _matches_target_image(getattr(space, "image", None)):
+        return
+    for region in area.regions:
+        if region.type == "WINDOW":
+            region.tag_redraw()
 
 
 def _tag_image_editors_redraw():
     """Tag ONLY the WINDOW region of matching IMAGE_EDITOR areas (skips headers, N-panels & 3D viewports)."""
     try:
-        wm = bpy.context.window_manager
-        if not wm:
-            return
-        for win in wm.windows:
-            for area in win.screen.areas:
-                if area.type != _IMAGE_EDITOR:
-                    continue
-                space = next((s for s in area.spaces if s.type == _IMAGE_EDITOR), None)
-                if space is None or not _matches_target_image(getattr(space, "image", None)):
-                    continue
-                for region in area.regions:
-                    if region.type == "WINDOW":
-                        region.tag_redraw()
+        for area in _iter_image_editor_areas():
+            _tag_matching_editor_window_regions(area)
     except Exception:
         pass
 
@@ -924,12 +933,8 @@ def _deactivate_now_main_thread():
         _state["draw_handler"] = None
     # Force a clean final redraw of all Image Editors so the native full-res image shows crisply
     try:
-        wm = bpy.context.window_manager
-        if wm:
-            for win in wm.windows:
-                for area in win.screen.areas:
-                    if area.type == _IMAGE_EDITOR:
-                        area.tag_redraw()
+        for area in _iter_image_editor_areas():
+            area.tag_redraw()
     except Exception:
         pass
     if callable(cb):

@@ -27,6 +27,8 @@ from . import auth_utils
 from . import render_overlay
 
 LOGIN_EXPIRED_MSG = "Nanode login expired. Log in with Google again."
+_RENDER_RESULT_NAME = "Render Result"
+_NANODE_AI_STATUS_PREFIX = "Nanode AI · "
 from .model_config import (
     DEFAULT_VIDEO_MODEL,
     MODEL_MAP,
@@ -80,16 +82,14 @@ def _list_process_visible_hwnds_win32() -> dict[int, str]:
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def _enum_cb(hwnd, _lparam):
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            pid = wintypes.DWORD(0)
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value != my_pid:
-                return True
-            length = user32.GetWindowTextLengthW(hwnd)
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            found[int(hwnd)] = buf.value
+            if user32.IsWindowVisible(hwnd):
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == my_pid:
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    found[int(hwnd)] = buf.value
             return True
 
         user32.EnumWindows(_enum_cb, 0)
@@ -131,6 +131,30 @@ def _maximize_render_window_win32(pre_hwnds: set[int]) -> bool:
     return False
 
 
+def _get_render_result_window_region(area):
+    if area.type != 'IMAGE_EDITOR':
+        return None
+    space = next((s for s in area.spaces if s.type == 'IMAGE_EDITOR'), None)
+    img = getattr(space, "image", None) if space else None
+    if not img or img.type != 'RENDER_RESULT':
+        return None
+    region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+    if not region or region.width < 16 or region.height < 16:
+        return None
+    return region
+
+
+def _iter_render_result_editor_regions():
+    wm = bpy.context.window_manager
+    if not wm:
+        return
+    for win in wm.windows:
+        for area in win.screen.areas:
+            region = _get_render_result_window_region(area)
+            if region is not None:
+                yield win, area, region
+
+
 def _fit_render_result_in_editors() -> tuple[bool, tuple[int, int]]:
     """Fit Render Result cleanly into every Image Editor currently displaying it.
     Returns (fitted, (region_w, region_h)).
@@ -138,30 +162,59 @@ def _fit_render_result_in_editors() -> tuple[bool, tuple[int, int]]:
     fitted = False
     last_reg_size = (0, 0)
     try:
-        wm = bpy.context.window_manager
-        if not wm:
-            return False, last_reg_size
-        for win in wm.windows:
-            for area in win.screen.areas:
-                if area.type != 'IMAGE_EDITOR':
-                    continue
-                space = next((s for s in area.spaces if s.type == 'IMAGE_EDITOR'), None)
-                img = getattr(space, "image", None) if space else None
-                if not img or img.type != 'RENDER_RESULT':
-                    continue
-                region = next((r for r in area.regions if r.type == 'WINDOW'), None)
-                if not region or region.width < 16 or region.height < 16:
-                    continue
-                # Never pass screen=win.screen here: Blender 5.2 forbids overriding temporary Render screens!
-                with bpy.context.temp_override(window=win, area=area, region=region):
-                    res = bpy.ops.image.view_all(fit_view=True)
-                if 'FINISHED' in res:
-                    fitted = True
-                    last_reg_size = (int(region.width), int(region.height))
-                area.tag_redraw()
+        for win, area, region in _iter_render_result_editor_regions():
+            # Never pass screen=win.screen here: Blender 5.2 forbids overriding temporary Render screens!
+            with bpy.context.temp_override(window=win, area=area, region=region):
+                res = bpy.ops.image.view_all(fit_view=True)
+            if 'FINISHED' in res:
+                fitted = True
+                last_reg_size = (int(region.width), int(region.height))
+            area.tag_redraw()
     except Exception as exc:
         print(f"[NANO BANANA] Auto-fit render view skipped: {exc}")
     return fitted, last_reg_size
+
+
+def _advance_maximize_phase(state: dict, pre_hwnds: set[int]):
+    if not state["maximized"]:
+        if _maximize_render_window_win32(pre_hwnds):
+            state["maximized"] = True
+            state["wait_after_max"] = 2
+            return 0.05
+        if state["ticks"] >= 5:
+            state["maximized"] = True
+    if state["wait_after_max"] > 0:
+        state["wait_after_max"] -= 1
+        return 0.05
+    return None
+
+
+def _step_maximize_and_fit_render_window(state: dict, pre_hwnds: set[int]):
+    state["ticks"] += 1
+    if state["ticks"] > 50:
+        return None
+
+    wait_delay = _advance_maximize_phase(state, pre_hwnds)
+    if wait_delay is not None:
+        return wait_delay
+
+    if not _render_view_state["result_ready"] and state["ticks"] < 25:
+        return 0.04
+
+    fitted, reg_size = _fit_render_result_in_editors()
+    if not fitted:
+        return 0.05
+
+    # Re-fit once if the OS window finished maximizing right after our first fit
+    if state["fitted_size"] is None:
+        state["fitted_size"] = reg_size
+        state["confirm_ticks"] = 1
+        return 0.08
+    if reg_size != state["fitted_size"] and state["confirm_ticks"] < 3:
+        state["fitted_size"] = reg_size
+        state["confirm_ticks"] += 1
+        return 0.08
+    return None
 
 
 def _schedule_maximize_and_fit_render_window(pre_hwnds: set[int]) -> None:
@@ -175,57 +228,49 @@ def _schedule_maximize_and_fit_render_window(pre_hwnds: set[int]) -> None:
     }
 
     def _tick():
-        state["ticks"] += 1
-        if state["ticks"] > 50:
-            return None
-
-        if not state["maximized"]:
-            if _maximize_render_window_win32(pre_hwnds):
-                state["maximized"] = True
-                state["wait_after_max"] = 2
-                return 0.05
-            if state["ticks"] >= 5:
-                state["maximized"] = True
-
-        if state["wait_after_max"] > 0:
-            state["wait_after_max"] -= 1
-            return 0.05
-
-        if not _render_view_state["result_ready"] and state["ticks"] < 25:
-            return 0.04
-
-        fitted, reg_size = _fit_render_result_in_editors()
-        if not fitted:
-            return 0.05
-
-        # Re-fit once if the OS window finished maximizing right after our first fit
-        if state["fitted_size"] is None:
-            state["fitted_size"] = reg_size
-            state["confirm_ticks"] = 1
-            return 0.08
-        if reg_size != state["fitted_size"] and state["confirm_ticks"] < 3:
-            state["fitted_size"] = reg_size
-            state["confirm_ticks"] += 1
-            return 0.08
-        return None
+        return _step_maximize_and_fit_render_window(state, pre_hwnds)
 
     bpy.app.timers.register(_tick, first_interval=0.02)
+
+
+def _measure_image_region_rect(region):
+    if not region or region.width < 16 or region.height < 16:
+        return None
+    try:
+        x0, y0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
+        x1, y1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
+        sw = abs(float(x1) - float(x0))
+        sh = abs(float(y1) - float(y0))
+        if sw > 8.0 and sh > 8.0:
+            return (0.5 * (float(x0) + float(x1)), 0.5 * (float(y0) + float(y1)), sw, sh)
+    except Exception:
+        return None
+    return None
+
+
+def _align_image_center_after_redraw(win, area, region, space, ai_img, old_cx: float, old_cy: float) -> None:
+    try:
+        if space.image == ai_img:
+            nx0, ny0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
+            nx1, ny1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
+            new_cx = 0.5 * (float(nx0) + float(nx1))
+            new_cy = 0.5 * (float(ny0) + float(ny1))
+            new_sw = max(1.0, abs(float(nx1) - float(nx0)))
+            new_sh = max(1.0, abs(float(ny1) - float(ny0)))
+            if abs(new_cx - old_cx) + abs(new_cy - old_cy) > 2.0:
+                dx_norm = (new_cx - old_cx) / new_sw
+                dy_norm = (new_cy - old_cy) / new_sh
+                with bpy.context.temp_override(window=win, area=area, region=region):
+                    bpy.ops.image.view_pan(offset=(dx_norm, dy_norm))
+                area.tag_redraw()
+    except Exception:
+        pass
 
 
 def _swap_image_preserving_rect(win, area, space, ai_img) -> None:
     """Swap space.image to ai_img while keeping the exact on-screen bounding box (zero zoom jump)."""
     region = next((r for r in area.regions if r.type == 'WINDOW'), None)
-    old_rect = None
-    if region and region.width >= 16 and region.height >= 16:
-        try:
-            x0, y0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
-            x1, y1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
-            sw = abs(float(x1) - float(x0))
-            sh = abs(float(y1) - float(y0))
-            if sw > 8.0 and sh > 8.0:
-                old_rect = (0.5 * (float(x0) + float(x1)), 0.5 * (float(y0) + float(y1)), sw, sh)
-        except Exception:
-            old_rect = None
+    old_rect = _measure_image_region_rect(region)
 
     space.image = ai_img
     if ai_img.channels == 4 and hasattr(space, "display_channels"):
@@ -246,34 +291,15 @@ def _swap_image_preserving_rect(win, area, space, ai_img) -> None:
                 return
 
             old_cx, old_cy, old_sw, old_sh = old_rect
-            target_ratio = min(old_sw / float(new_w), old_sh / float(new_h))
-            target_ratio = max(0.01, min(64.0, target_ratio))
+            target_ratio = max(0.01, min(64.0, min(old_sw / float(new_w), old_sh / float(new_h))))
             bpy.ops.image.view_zoom_ratio(ratio=target_ratio)
         area.tag_redraw()
 
         # Optional 1-tick center alignment check after view2d redraws (preserves manual pan offsets too)
-        def _align_center_after_redraw():
-            try:
-                if space.image != ai_img:
-                    return None
-                nx0, ny0 = region.view2d.view_to_region(0.0, 0.0, clip=False)
-                nx1, ny1 = region.view2d.view_to_region(1.0, 1.0, clip=False)
-                new_cx = 0.5 * (float(nx0) + float(nx1))
-                new_cy = 0.5 * (float(ny0) + float(ny1))
-                new_sw = max(1.0, abs(float(nx1) - float(nx0)))
-                new_sh = max(1.0, abs(float(ny1) - float(ny0)))
-                err_before = abs(new_cx - old_cx) + abs(new_cy - old_cy)
-                if err_before > 2.0:
-                    dx_norm = (new_cx - old_cx) / new_sw
-                    dy_norm = (new_cy - old_cy) / new_sh
-                    with bpy.context.temp_override(window=win, area=area, region=region):
-                        bpy.ops.image.view_pan(offset=(dx_norm, dy_norm))
-                    area.tag_redraw()
-            except Exception:
-                pass
-            return None
-
-        bpy.app.timers.register(_align_center_after_redraw, first_interval=0.02)
+        bpy.app.timers.register(
+            lambda: _align_image_center_after_redraw(win, area, region, space, ai_img, old_cx, old_cy),
+            first_interval=0.02,
+        )
     except Exception as exc:
         print(f"[NANO BANANA] Preserve image rect fallback: {exc}")
 
@@ -298,159 +324,301 @@ def _finish_omni_submission(apply_cooldown=True):
         _omni_last_submission_finished_at = 0.0
 
 
+def _read_addon_beta_token(context=None) -> tuple[str, object]:
+    ctx = context if context is not None else bpy.context
+    prefs = ctx.preferences.addons.get(__package__)
+    token = ""
+    if prefs and hasattr(prefs.preferences, 'beta_token'):
+        token = prefs.preferences.beta_token.strip()
+    return token, prefs
+
+
+def _reset_pre_capture(request_id=None) -> None:
+    _pre_capture['ready'] = False
+    _pre_capture['path'] = None
+    _pre_capture['engine'] = None
+    _pre_capture['reference_paths'] = []
+    _pre_capture['style_reference_index'] = None
+    _pre_capture['temp_dir'] = None
+    _pre_capture['debug_path'] = None
+    if request_id is not None:
+        _pre_capture['request_id'] = request_id
+
+
+def _should_use_transparent_capture(scene, props) -> bool:
+    if not supports_native_alpha(props.ai_model):
+        return False
+    requested_bg = getattr(props, "background_mode", "AUTO")
+    if requested_bg == 'TRANSPARENT':
+        return True
+    return requested_bg == 'AUTO' and bool(getattr(scene.render, "film_transparent", False))
+
+
+def _has_ready_pre_capture(expected_engine: str) -> bool:
+    return bool(
+        _pre_capture.get('ready')
+        and _pre_capture.get('path')
+        and _pre_capture.get('engine') == expected_engine
+    )
+
+
+def _find_view3d_override() -> dict:
+    wm = bpy.context.window_manager
+    for win in wm.windows:
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D':
+                return {"window": win, "screen": win.screen, "area": area}
+    return {}
+
+
+def _trigger_nano_banana_ai_render():
+    try:
+        override = _find_view3d_override()
+        if override:
+            with bpy.context.temp_override(**override):
+                bpy.ops.banana.ai_render()
+        else:
+            bpy.ops.banana.ai_render()
+    except Exception as e:
+        print(f"[NANO BANANA] Auto-trigger failed: {e}")
+    return None  # Don't repeat
+
+
+def _resolve_background_param(scene, props):
+    if not supports_native_alpha(props.ai_model):
+        return None
+    raw_bg = getattr(props, "background_mode", "AUTO")
+    if raw_bg == 'AUTO' and bool(getattr(scene.render, "film_transparent", False)):
+        return "transparent"
+    return normalize_background_mode(raw_bg)
+
+
+def _compute_request_dimensions(scene, props) -> tuple[int, int]:
+    render = scene.render
+    base_res = int(props.resolution) if hasattr(props, 'resolution') else 1024
+    scene_aspect = render.resolution_x / render.resolution_y if render.resolution_y > 0 else 1.0
+    if scene_aspect >= 1:
+        return base_res, int(base_res / scene_aspect)
+    return int(base_res * scene_aspect), base_res
+
+
+def _dispatch_direct_key_ui_reset(scene) -> None:
+    from . import threading_utils
+
+    def _update_direct_ui():
+        if hasattr(scene, 'gemini_render'):
+            scene.gemini_render.beta_balance = -1
+            scene.gemini_render.last_generation_id = 0
+            scene.gemini_render.last_generation_rated = False
+
+    threading_utils.execute_in_main_thread(_update_direct_ui)
+
+
+def _notify_beta_balance_update(scene, worker_state: dict, is_direct_key: bool) -> None:
+    if is_direct_key or worker_state["new_balance"] is None:
+        return
+    from . import threading_utils
+
+    gen_id = worker_state["generation_id"]
+    new_balance = worker_state["new_balance"]
+
+    def _update_beta_ui():
+        if hasattr(scene, 'gemini_render'):
+            scene.gemini_render.beta_balance = new_balance
+            scene.gemini_render.last_generation_id = int(gen_id) if gen_id else 0
+            scene.gemini_render.last_generation_rated = False
+
+    threading_utils.execute_in_main_thread(_update_beta_ui)
+
+
+def _run_nano_banana_worker_thread(worker_state: dict, cfg: dict, prompt: str) -> None:
+    try:
+        from . import beta_api
+        from .gemini_api import GeminiAPI
+
+        is_color = (cfg["render_mode"] == 'EEVEE')
+        if cfg["is_direct_key"]:
+            gemini = GeminiAPI(api_key=cfg["token"], model=cfg["model_name"])
+            img_bytes, _ = gemini.generate_image(
+                depth_image_path=cfg["depth_path"],
+                user_prompt=prompt,
+                reference_image_path=cfg["reference_path"],
+                is_color_render=is_color,
+                width=cfg["width"],
+                height=cfg["height"],
+                background=cfg["background_param"],
+            )
+            worker_state["image_data"] = img_bytes
+        else:
+            prompt_builder = GeminiAPI.__new__(GeminiAPI)
+            full_prompt = prompt_builder._build_prompt(
+                prompt,
+                has_reference=bool(cfg["reference_path"]),
+                is_color_render=is_color,
+                background=cfg["background_param"],
+            )
+            img_bytes, gen_id, new_bal = beta_api.generate(
+                prompt=full_prompt,
+                model=cfg["model_name"],
+                input_image_path=cfg["depth_path"],
+                reference_image_path=cfg["reference_path"],
+                gen_type=cfg["gen_type"],
+                width=cfg["width"],
+                height=cfg["height"],
+                user_prompt=prompt,
+                background=cfg["background_param"],
+            )
+            worker_state["image_data"] = img_bytes
+            worker_state["generation_id"] = gen_id
+            worker_state["new_balance"] = new_bal
+    except Exception as exc:
+        worker_state["error"] = exc
+    finally:
+        worker_state["done"] = True
+
+
+def _parse_no_credits_error(message) -> tuple[int, int]:
+    try:
+        import json
+        detail = json.loads(message) if isinstance(message, str) and message.startswith('{') else {}
+        return detail.get('credits_needed', 0), detail.get('credits_available', 0)
+    except (ValueError, KeyError):
+        return 0, 0
+
+
+def _show_no_credits_popup_main_thread(credits_needed: int, credits_available: int) -> None:
+    from . import threading_utils
+
+    def _show_popup():
+        try:
+            bpy.ops.banana.show_no_credits_popup(
+                'INVOKE_DEFAULT',
+                credits_needed=credits_needed,
+                credits_available=credits_available,
+            )
+        except Exception as ex:
+            print(f"[NANO BANANA] Popup error: {ex}")
+
+    threading_utils.execute_in_main_thread(_show_popup)
+
+
+def _cleanup_render_temp_files(reference_path) -> None:
+    if reference_path:
+        try:
+            os.unlink(reference_path)
+        except OSError:
+            pass
+    from . import depth_utils
+    try:
+        depth_utils.DepthRenderer().cleanup_temp_files()
+    except Exception:
+        pass
+
+
 class BananaOTRender(bpy.types.Operator):
     """Pre-capture viewport, then trigger F12 render engine"""
     bl_idname = "banana.ai_render"
     bl_label = "AI Render"
     bl_description = "Render using Nano Banana AI"
 
-    def execute(self, context):
-        scene = context.scene
-        engine = scene.render.engine
-        props = scene.gemini_render if hasattr(scene, 'gemini_render') else None
-        print(
-            f"[NANO BANANA] banana.ai_render invoked "
-            f"(engine={engine}, model={getattr(props, 'ai_model', '?')}, "
-            f"res={getattr(props, 'resolution', '?')}, bg={getattr(props, 'background_mode', '?')})"
-        )
+    def _cancel_with_error(self, msg: str):
+        print(f"[NANO BANANA] Cancelled: {msg}")
+        self.report({'ERROR'}, msg)
+        return {'CANCELLED'}
 
-        # If not Nano Banana engine, fall through to standard render
-        if engine not in NANODE_RENDER_ENGINES:
-            bpy.ops.render.render('INVOKE_DEFAULT')
-            return {'FINISHED'}
-
+    def _validate_common_inputs(self, context, scene, props):
         if not props:
-            print("[NANO BANANA] Cancelled: Nano Banana properties not found")
-            self.report({'ERROR'}, "Nano Banana properties not found")
-            return {'CANCELLED'}
+            self._cancel_with_error("Nano Banana properties not found")
+            return None
 
-        # Validate beta token
-        prefs = context.preferences.addons.get(__package__)
-        token = ""
-        if prefs and hasattr(prefs.preferences, 'beta_token'):
-            token = prefs.preferences.beta_token.strip()
+        token, prefs = _read_addon_beta_token(context)
         if not token:
-            msg = "No beta token. Go to Edit → Preferences → Add-ons → Nano Banana"
-            print(f"[NANO BANANA] Cancelled: {msg}")
-            self.report({'ERROR'}, msg)
-            return {'CANCELLED'}
+            self._cancel_with_error("No beta token. Go to Edit → Preferences → Add-ons → Nano Banana")
+            return None
 
         if not scene.camera:
-            msg = "No active camera in scene"
-            print(f"[NANO BANANA] Cancelled: {msg}")
-            self.report({'ERROR'}, msg)
-            return {'CANCELLED'}
+            self._cancel_with_error("No active camera in scene")
+            return None
 
         if not props.prompt.strip() or len(props.prompt.strip()) < 10:
-            msg = "Prompt too short (minimum 10 characters)"
-            print(f"[NANO BANANA] Cancelled: {msg}")
-            self.report({'ERROR'}, msg)
-            return {'CANCELLED'}
+            self._cancel_with_error("Prompt too short (minimum 10 characters)")
+            return None
 
-        if engine == 'NANO_BANANA' and auth_utils.is_nanode_token(token):
-            from . import beta_api
-            try:
-                account = beta_api.validate_nanode_token()
-                if "balance" in account:
-                    props.beta_balance = int(account.get("balance") or 0)
-            except beta_api.BetaAPIError as exc:
-                if beta_api.is_invalid_token_error(exc):
-                    message = LOGIN_EXPIRED_MSG
-                else:
-                    message = f"Nanode server check failed: {exc.message}"
+        return token, prefs
+
+    def _validate_nanode_account(self, props, scene=None, is_omni: bool = False) -> bool:
+        from . import beta_api
+        try:
+            account = beta_api.validate_nanode_token()
+            if "balance" in account:
+                props.beta_balance = int(account.get("balance") or 0)
+            return True
+        except beta_api.BetaAPIError as exc:
+            message = (
+                LOGIN_EXPIRED_MSG
+                if beta_api.is_invalid_token_error(exc)
+                else f"Nanode server check failed: {exc.message}"
+            )
+            if is_omni:
+                _set_omni_status(scene, message)
+            else:
                 print(f"[NANO BANANA] Auth check failed ({exc.status_code}): {message}")
                 props.status_text = message
-                self.report({'ERROR'}, message)
-                return {'CANCELLED'}
+            self.report({'ERROR'}, message)
+            return False
 
-        if engine == 'NANODE_OMNI':
-            is_nanode = auth_utils.is_nanode_token(token)
-            is_personal = auth_utils.is_google_api_key(token)
-            if not is_nanode and not is_personal:
-                self.report({'ERROR'}, "Configure Nanode Login or a personal Google API key for Omni Engine")
-                return {'CANCELLED'}
+    def _invoke_omni_render_op(self):
+        try:
+            result = bpy.ops.render.render('INVOKE_DEFAULT')
+        except Exception:
+            _cleanup_capture()
+            _finish_omni_submission()
+            raise
+        if 'CANCELLED' in result:
+            _cleanup_capture()
+            _finish_omni_submission()
+            self.report({'ERROR'}, "Omni render could not be started")
+            return {'CANCELLED'}
+        return {'FINISHED'}
 
-            if is_nanode:
-                from . import beta_api
-                try:
-                    account = beta_api.validate_nanode_token()
-                    if "balance" in account:
-                        props.beta_balance = int(account.get("balance") or 0)
-                except beta_api.BetaAPIError as exc:
-                    if beta_api.is_invalid_token_error(exc):
-                        message = LOGIN_EXPIRED_MSG
-                    else:
-                        message = f"Nanode server check failed: {exc.message}"
-                    _set_omni_status(scene, message)
-                    self.report({'ERROR'}, message)
-                    return {'CANCELLED'}
-
-            if not _begin_omni_submission():
-                message = "Omni submission is busy. Wait a few seconds before trying again."
-                _set_omni_status(scene, message)
-                self.report({'WARNING'}, message)
-                return {'CANCELLED'}
-
-            _pre_capture['ready'] = False
-            _pre_capture['path'] = None
-            _pre_capture['reference_paths'] = []
-            _pre_capture['style_reference_index'] = None
-            _pre_capture['temp_dir'] = None
-            _pre_capture['debug_path'] = None
-            _pre_capture['request_id'] = uuid.uuid4().hex
-
-            try:
-                capture = _prepare_omni_capture(scene, props)
-                _pre_capture.update(capture)
-                _pre_capture['engine'] = 'NANODE_OMNI'
-                _pre_capture['ready'] = True
-                print(f"[NANODE OMNI] Pre-capture done: {capture.get('path')}")
-                if capture.get("debug_path"):
-                    _set_omni_status(scene, f"Source video saved: {capture.get('debug_path')}")
-            except Exception as e:
-                _finish_omni_submission()
-                self.report({'ERROR'}, f"Omni capture failed: {e}")
-                return {'CANCELLED'}
-
-            try:
-                result = bpy.ops.render.render('INVOKE_DEFAULT')
-            except Exception:
-                _cleanup_capture()
-                _finish_omni_submission()
-                raise
-            if 'CANCELLED' in result:
-                _cleanup_capture()
-                _finish_omni_submission()
-                self.report({'ERROR'}, "Omni render could not be started")
-                return {'CANCELLED'}
-            return {'FINISHED'}
-
-        if not supports_image_resolution(props.ai_model, getattr(props, "resolution", "1024")):
-            msg = get_unsupported_resolution_message(props.ai_model)
-            print(f"[NANO BANANA] Cancelled: {msg}")
-            self.report({'ERROR'}, msg)
+    def _execute_omni_render(self, scene, props, token):
+        is_nanode = auth_utils.is_nanode_token(token)
+        is_personal = auth_utils.is_google_api_key(token)
+        if not is_nanode and not is_personal:
+            self.report({'ERROR'}, "Configure Nanode Login or a personal Google API key for Omni Engine")
             return {'CANCELLED'}
 
-        requested_bg = getattr(props, "background_mode", "AUTO")
-        use_transparent_capture = supports_native_alpha(props.ai_model) and (
-            requested_bg == 'TRANSPARENT'
-            or (requested_bg == 'AUTO' and bool(getattr(scene.render, "film_transparent", False)))
-        )
+        if is_nanode and not self._validate_nanode_account(props, scene=scene, is_omni=True):
+            return {'CANCELLED'}
 
-        # --- Step 1: Pre-capture viewport (NO render lock here!) ---
+        if not _begin_omni_submission():
+            message = "Omni submission is busy. Wait a few seconds before trying again."
+            _set_omni_status(scene, message)
+            self.report({'WARNING'}, message)
+            return {'CANCELLED'}
+
+        _reset_pre_capture(request_id=uuid.uuid4().hex)
+        try:
+            capture = _prepare_omni_capture(scene, props)
+            _pre_capture.update(capture)
+            _pre_capture['engine'] = 'NANODE_OMNI'
+            _pre_capture['ready'] = True
+            print(f"[NANODE OMNI] Pre-capture done: {capture.get('path')}")
+            if capture.get("debug_path"):
+                _set_omni_status(scene, f"Source video saved: {capture.get('debug_path')}")
+        except Exception as e:
+            _finish_omni_submission()
+            self.report({'ERROR'}, f"Omni capture failed: {e}")
+            return {'CANCELLED'}
+
+        return self._invoke_omni_render_op()
+
+    def _capture_nano_banana_viewport(self, scene, props, enable_anim: bool):
+        use_transparent_capture = _should_use_transparent_capture(scene, props)
         from . import depth_utils
         depth_renderer = depth_utils.DepthRenderer()
-
-        _pre_capture['ready'] = False
-        _pre_capture['path'] = None
-        _pre_capture['engine'] = None
-        _pre_capture['reference_paths'] = []
-        _pre_capture['style_reference_index'] = None
-        _pre_capture['temp_dir'] = None
-        _pre_capture['debug_path'] = None
-
+        _reset_pre_capture()
         overlay_depth_path = None
-        enable_anim = bool(getattr(prefs.preferences, "enable_render_animation", True)) if prefs else True
 
         try:
             if props.render_mode == 'DEPTH':
@@ -474,7 +642,7 @@ class BananaOTRender(bpy.types.Operator):
             _pre_capture['source_mode'] = props.render_mode
             _pre_capture['input_mode'] = 'FRAME'
             print(f"[NANO BANANA] Pre-capture done: {path}")
-
+            return path, overlay_depth_path
         except Exception as e:
             print(f"[NANO BANANA] Viewport capture failed: {e}")
             self.report({'ERROR'}, f"Viewport capture failed: {e}")
@@ -482,16 +650,16 @@ class BananaOTRender(bpy.types.Operator):
                 depth_renderer.cleanup_temp_files()
             except Exception:
                 pass
-            return {'CANCELLED'}
+            return None
 
-        # --- Step 2: Activate 60 FPS GPU shader overlay (if enabled in Preferences) & trigger F12 render ---
+    def _start_nano_banana_render(self, path: str, overlay_depth_path, props, enable_anim: bool):
         _render_view_state["result_ready"] = False
         pre_hwnds = set(_list_process_visible_hwnds_win32().keys())
         if enable_anim:
             render_overlay.start_overlay_main_thread(
                 path,
                 is_depth=(props.render_mode == 'DEPTH'),
-                target_image_names={"Render Result"},
+                target_image_names={_RENDER_RESULT_NAME},
                 match_render_result=True,
                 depth_image_path=overlay_depth_path,
             )
@@ -506,8 +674,44 @@ class BananaOTRender(bpy.types.Operator):
                 render_overlay.stop_overlay()
         else:
             _schedule_maximize_and_fit_render_window(pre_hwnds)
-
         return {'FINISHED'}
+
+    def _execute_nano_banana_render(self, scene, props, prefs, token):
+        if auth_utils.is_nanode_token(token) and not self._validate_nanode_account(props):
+            return {'CANCELLED'}
+        if not supports_image_resolution(props.ai_model, getattr(props, "resolution", "1024")):
+            return self._cancel_with_error(get_unsupported_resolution_message(props.ai_model))
+
+        enable_anim = bool(getattr(prefs.preferences, "enable_render_animation", True)) if prefs else True
+        captured = self._capture_nano_banana_viewport(scene, props, enable_anim)
+        if captured is None:
+            return {'CANCELLED'}
+        path, overlay_depth_path = captured
+        return self._start_nano_banana_render(path, overlay_depth_path, props, enable_anim)
+
+    def execute(self, context):
+        scene = context.scene
+        engine = scene.render.engine
+        props = scene.gemini_render if hasattr(scene, 'gemini_render') else None
+        print(
+            f"[NANO BANANA] banana.ai_render invoked "
+            f"(engine={engine}, model={getattr(props, 'ai_model', '?')}, "
+            f"res={getattr(props, 'resolution', '?')}, bg={getattr(props, 'background_mode', '?')})"
+        )
+
+        # If not Nano Banana engine, fall through to standard render
+        if engine not in NANODE_RENDER_ENGINES:
+            bpy.ops.render.render('INVOKE_DEFAULT')
+            return {'FINISHED'}
+
+        validated = self._validate_common_inputs(context, scene, props)
+        if validated is None:
+            return {'CANCELLED'}
+        token, prefs = validated
+
+        if engine == 'NANODE_OMNI':
+            return self._execute_omni_render(scene, props, token)
+        return self._execute_nano_banana_render(scene, props, prefs, token)
 
 
 class NanoBananaRenderEngine(bpy.types.RenderEngine):
@@ -519,172 +723,61 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
     bl_use_eevee_viewport = True
     bl_use_gpu_context = False
 
-    def render(self, depsgraph):
-        """
-        Called by Blender after BananaOTRender pre-captured the viewport.
-        Reads the stored capture, calls Gemini API, writes result into F12 viewer.
-        """
-        render_start = time.time()
-        scene = depsgraph.scene
-        props = scene.gemini_render if hasattr(scene, 'gemini_render') else None
+    def _abort_animation_render(self, scene):
+        message = "Render Animation is disabled for Nano Banana. Use AI Render once."
+        live_scene = bpy.data.scenes.get(scene.name)
+        if live_scene and hasattr(live_scene, "gemini_render"):
+            live_scene.gemini_render.status_text = message
+        _pre_capture['ready'] = False
+        self.report({'ERROR'}, message)
+        raise RuntimeError(message)
 
-        if self.is_preview:
-            return  # Nano Banana does not support rendering material preview spheres
+    def _schedule_fallback_ai_render(self, scene):
+        print("[NANO BANANA] Render called without pre-capture — scheduling banana.ai_render()")
+        render_w = int(scene.render.resolution_x * scene.render.resolution_percentage / 100)
+        render_h = int(scene.render.resolution_y * scene.render.resolution_percentage / 100)
+        result = self.begin_result(0, 0, render_w, render_h)
+        self.end_result(result)
+        bpy.app.timers.register(_trigger_nano_banana_ai_render, first_interval=0.5)
 
-        if not props:
-            self.report({'ERROR'}, "Nano Banana properties not found")
-            return
-
-        if self.is_animation:
-            message = "Render Animation is disabled for Nano Banana. Use AI Render once."
-            live_scene = bpy.data.scenes.get(scene.name)
-            if live_scene and hasattr(live_scene, "gemini_render"):
-                live_scene.gemini_render.status_text = message
-            _pre_capture['ready'] = False
-            self.report({'ERROR'}, message)
-            raise RuntimeError(message)
-
-        # Check for pre-captured viewport data
-        if not _pre_capture.get('ready') or not _pre_capture.get('path') or _pre_capture.get('engine') != 'NANO_BANANA':
-            print("[NANO BANANA] Render called without pre-capture — scheduling banana.ai_render()")
-            # Called from menu (Render → Render Image) without pre-capture.
-            # Return empty result, then schedule our operator to do it properly.
-            render_w = int(scene.render.resolution_x * scene.render.resolution_percentage / 100)
-            render_h = int(scene.render.resolution_y * scene.render.resolution_percentage / 100)
-            result = self.begin_result(0, 0, render_w, render_h)
-            self.end_result(result)
-
-            def _trigger_proper_render():
-                try:
-                    wm = bpy.context.window_manager
-                    override = {}
-                    for win in wm.windows:
-                        for area in win.screen.areas:
-                            if area.type == 'VIEW_3D':
-                                override = {"window": win, "screen": win.screen, "area": area}
-                                break
-                        if override:
-                            break
-                    if override:
-                        with bpy.context.temp_override(**override):
-                            bpy.ops.banana.ai_render()
-                    else:
-                        bpy.ops.banana.ai_render()
-                except Exception as e:
-                    print(f"[NANO BANANA] Auto-trigger failed: {e}")
-                return None  # Don't repeat
-
-            bpy.app.timers.register(_trigger_proper_render, first_interval=0.5)
-            return
+    def _prepare_render_config(self, scene, props) -> dict:
+        from . import threading_utils
 
         depth_path = _pre_capture['path']
         _pre_capture['ready'] = False  # Consume
-
-        # Validate beta token
-        from . import beta_api
-
-        from . import threading_utils
-
         render_mode = props.render_mode
         model_name = MODEL_MAP.get(props.ai_model, 'gemini-nano-banana-3')
-        background_param = None
-        if supports_native_alpha(props.ai_model):
-            raw_bg = getattr(props, "background_mode", "AUTO")
-            if raw_bg == 'AUTO' and bool(getattr(scene.render, "film_transparent", False)):
-                background_param = "transparent"
-            else:
-                background_param = normalize_background_mode(raw_bg)
-
-        # --- Call via Beta Server ---
+        background_param = _resolve_background_param(scene, props)
         gen_type = 'render_eevee' if render_mode == 'EEVEE' else 'render_depth'
-        if render_mode == 'DEPTH':
-            self.update_stats("", f"Sending depth map to {model_name}...")
-        else:
-            self.update_stats("", f"Sending image to {model_name}...")
+        subject_label = "depth map" if render_mode == 'DEPTH' else "image"
+        self.update_stats("", f"Sending {subject_label} to {model_name}...")
 
         reference_path = threading_utils.save_reference_image_temp(scene)
-
-        # Determine dimensions from scene render settings and addon UI property
-        render = scene.render
-        base_res = int(props.resolution) if hasattr(props, 'resolution') else 1024
-        scene_aspect = render.resolution_x / render.resolution_y if render.resolution_y > 0 else 1.0
-        
-        if scene_aspect >= 1:
-            width = base_res
-            height = int(base_res / scene_aspect)
-        else:
-            width = int(base_res * scene_aspect)
-            height = base_res
-
-        # Determine token for direct vs server API
-        token = ""
-        prefs = bpy.context.preferences.addons.get(__package__)
-        if prefs and hasattr(prefs.preferences, "beta_token"):
-            token = prefs.preferences.beta_token.strip()
+        width, height = _compute_request_dimensions(scene, props)
+        token, _ = _read_addon_beta_token()
+        is_direct_key = auth_utils.is_google_api_key(token)
+        if is_direct_key:
+            _dispatch_direct_key_ui_reset(scene)
 
         render_w = max(1, int(scene.render.resolution_x * scene.render.resolution_percentage / 100))
         render_h = max(1, int(scene.render.resolution_y * scene.render.resolution_percentage / 100))
+        return {
+            "depth_path": depth_path,
+            "render_mode": render_mode,
+            "model_name": model_name,
+            "status_label": f"{_NANODE_AI_STATUS_PREFIX}{model_name}",
+            "background_param": background_param,
+            "gen_type": gen_type,
+            "reference_path": reference_path,
+            "width": width,
+            "height": height,
+            "token": token,
+            "is_direct_key": is_direct_key,
+            "render_w": render_w,
+            "render_h": render_h,
+        }
 
-        # Prepare worker call so RenderEngine thread stays responsive (live timer + AI aura + Esc cancel)
-        worker_state: dict = {"done": False, "image_data": None, "generation_id": 0, "new_balance": None, "error": None}
-        is_direct_key = auth_utils.is_google_api_key(token)
-
-        if is_direct_key:
-            def _update_direct_ui():
-                if hasattr(scene, 'gemini_render'):
-                    scene.gemini_render.beta_balance = -1
-                    scene.gemini_render.last_generation_id = 0
-                    scene.gemini_render.last_generation_rated = False
-            threading_utils.execute_in_main_thread(_update_direct_ui)
-
-        def _api_worker():
-            try:
-                from .gemini_api import GeminiAPI
-                is_color = (render_mode == 'EEVEE')
-                if is_direct_key:
-                    gemini = GeminiAPI(api_key=token, model=model_name)
-                    img_bytes, _ = gemini.generate_image(
-                        depth_image_path=depth_path,
-                        user_prompt=props.prompt,
-                        reference_image_path=reference_path,
-                        is_color_render=is_color,
-                        width=width,
-                        height=height,
-                        background=background_param,
-                    )
-                    worker_state["image_data"] = img_bytes
-                else:
-                    prompt_builder = GeminiAPI.__new__(GeminiAPI)
-                    full_prompt = prompt_builder._build_prompt(
-                        props.prompt,
-                        has_reference=bool(reference_path),
-                        is_color_render=is_color,
-                        background=background_param,
-                    )
-                    img_bytes, gen_id, new_bal = beta_api.generate(
-                        prompt=full_prompt,
-                        model=model_name,
-                        input_image_path=depth_path,
-                        reference_image_path=reference_path,
-                        gen_type=gen_type,
-                        width=width,
-                        height=height,
-                        user_prompt=props.prompt,
-                        background=background_param,
-                    )
-                    worker_state["image_data"] = img_bytes
-                    worker_state["generation_id"] = gen_id
-                    worker_state["new_balance"] = new_bal
-            except Exception as exc:
-                worker_state["error"] = exc
-            finally:
-                worker_state["done"] = True
-
-        # Open Render Result immediately so Blender ticks its native timer and displays crisp preview under GPU aura
-        result = self.begin_result(0, 0, render_w, render_h)
-        result_closed = False
-        self.update_stats("", f"Nanode AI · {model_name}")
-
+    def _upload_crisp_preview(self, result, depth_path: str, render_w: int, render_h: int, scene) -> None:
         if depth_path and os.path.isfile(depth_path):
             try:
                 with open(depth_path, "rb") as f:
@@ -696,23 +789,57 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 print(f"[NANO BANANA] Crisp preview upload skipped: {exc}")
         _render_view_state["result_ready"] = True
 
-        worker_thread = threading.Thread(target=_api_worker, daemon=True)
+    def _poll_worker_until_done(self, worker_state: dict, result, render_start: float, status_label: str) -> bool:
+        while not worker_state["done"]:
+            if self.test_break():
+                render_overlay.stop_overlay()
+                self.end_result(result, cancel=True)
+                return False
+
+            elapsed_now = time.time() - render_start
+            progress = min(0.95, 1.0 - math.exp(-elapsed_now / 12.0))
+            self.update_progress(progress)
+            self.update_stats("", status_label)
+            time.sleep(0.08)
+        return True
+
+    def _handle_beta_api_error(self, exc, result, result_closed: bool) -> None:
+        if not result_closed:
+            self.end_result(result, cancel=True)
+        if exc.status_code == 402:
+            credits_needed, credits_available = _parse_no_credits_error(exc.message)
+            _show_no_credits_popup_main_thread(credits_needed, credits_available)
+            self.report({'ERROR'}, f"Not enough credits: need {credits_needed}, have {credits_available}")
+        else:
+            print(f"[NANO BANANA] ERROR: Beta server ({exc.status_code}): {exc.message}")
+            self.report({'ERROR'}, f"Beta server: {exc.message}")
+
+    def _handle_generic_render_error(self, exc, result, result_closed: bool) -> None:
+        if not result_closed:
+            self.end_result(result, cancel=True)
+        print(f"[NANO BANANA] ERROR: {type(exc).__name__}: {exc}")
+        if type(exc).__name__ == "GeminiAPIError":
+            self.report({'ERROR'}, f"Google API Error: {str(exc)}")
+        else:
+            self.report({'ERROR'}, f"AI generation failed: {str(exc)}")
+
+    def _execute_api_worker(self, scene, props, cfg: dict, result, render_start: float):
+        from . import beta_api
+
+        worker_state: dict = {"done": False, "image_data": None, "generation_id": 0, "new_balance": None, "error": None}
+        worker_thread = threading.Thread(
+            target=_run_nano_banana_worker_thread,
+            args=(worker_state, cfg, props.prompt),
+            daemon=True,
+        )
         worker_thread.start()
 
+        result_closed = False
         succeeded = False
         try:
-            while not worker_state["done"]:
-                if self.test_break():
-                    render_overlay.stop_overlay()
-                    self.end_result(result, cancel=True)
-                    result_closed = True
-                    return
-
-                elapsed_now = time.time() - render_start
-                progress = min(0.95, 1.0 - math.exp(-elapsed_now / 12.0))
-                self.update_progress(progress)
-                self.update_stats("", f"Nanode AI · {model_name}")
-                time.sleep(0.08)
+            if not self._poll_worker_until_done(worker_state, result, render_start, cfg["status_label"]):
+                result_closed = True
+                return None, False
 
             if worker_state["error"] is not None:
                 render_overlay.stop_overlay()
@@ -725,96 +852,74 @@ class NanoBananaRenderEngine(bpy.types.RenderEngine):
                 succeeded = True
                 render_overlay.hold_before_frame()
                 render_overlay.prepare_after_frame_bytes(image_data)
-            if not is_direct_key and worker_state["new_balance"] is not None:
-                gen_id = worker_state["generation_id"]
-                new_balance = worker_state["new_balance"]
-
-                def _update_beta_ui():
-                    if hasattr(scene, 'gemini_render'):
-                        scene.gemini_render.beta_balance = new_balance
-                        scene.gemini_render.last_generation_id = int(gen_id) if gen_id else 0
-                        scene.gemini_render.last_generation_rated = False
-                threading_utils.execute_in_main_thread(_update_beta_ui)
+            _notify_beta_balance_update(scene, worker_state, cfg["is_direct_key"])
+            return image_data, True
 
         except beta_api.BetaAPIError as e:
-            if not result_closed:
-                self.end_result(result, cancel=True)
-                result_closed = True
-            if e.status_code == 402:
-                try:
-                    import json
-                    detail = json.loads(e.message) if isinstance(e.message, str) and e.message.startswith('{') else {}
-                    credits_needed = detail.get('credits_needed', 0)
-                    credits_available = detail.get('credits_available', 0)
-                except (ValueError, KeyError):
-                    credits_needed = 0
-                    credits_available = 0
-
-                def _show_popup():
-                    try:
-                        bpy.ops.banana.show_no_credits_popup(
-                            'INVOKE_DEFAULT',
-                            credits_needed=credits_needed,
-                            credits_available=credits_available
-                        )
-                    except Exception as ex:
-                        print(f"[NANO BANANA] Popup error: {ex}")
-
-                threading_utils.execute_in_main_thread(_show_popup)
-                self.report({'ERROR'}, f"Not enough credits: need {credits_needed}, have {credits_available}")
-            else:
-                print(f"[NANO BANANA] ERROR: Beta server ({e.status_code}): {e.message}")
-                self.report({'ERROR'}, f"Beta server: {e.message}")
-            return
-
+            self._handle_beta_api_error(e, result, result_closed)
+            return None, False
         except Exception as e:
-            if not result_closed:
-                self.end_result(result, cancel=True)
-                result_closed = True
-            print(f"[NANO BANANA] ERROR: {type(e).__name__}: {e}")
-            if type(e).__name__ == "GeminiAPIError":
-                self.report({'ERROR'}, f"Google API Error: {str(e)}")
-            else:
-                self.report({'ERROR'}, f"AI generation failed: {str(e)}")
-            return
+            self._handle_generic_render_error(e, result, result_closed)
+            return None, False
         finally:
             if not succeeded:
                 render_overlay.stop_overlay()
-            if reference_path:
-                try:
-                    os.unlink(reference_path)
-                except OSError:
-                    pass
-            from . import depth_utils
-            try:
-                depth_utils.DepthRenderer().cleanup_temp_files()
-            except Exception:
-                pass
+            _cleanup_render_temp_files(cfg["reference_path"])
+
+    def render(self, depsgraph):
+        """
+        Called by Blender after BananaOTRender pre-captured the viewport.
+        Reads the stored capture, calls Gemini API, writes result into F12 viewer.
+        """
+        render_start = time.time()
+        scene = depsgraph.scene
+        props = getattr(scene, 'gemini_render', None)
+
+        if self.is_preview:
+            return  # Nano Banana does not support rendering material preview spheres
+        if not props:
+            self.report({'ERROR'}, "Nano Banana properties not found")
+            return
+        if self.is_animation:
+            self._abort_animation_render(scene)
+        if not _has_ready_pre_capture('NANO_BANANA'):
+            self._schedule_fallback_ai_render(scene)
+            return
+
+        cfg = self._prepare_render_config(scene, props)
+        result = self.begin_result(0, 0, cfg["render_w"], cfg["render_h"])
+        self.update_stats("", cfg["status_label"])
+        self._upload_crisp_preview(result, cfg["depth_path"], cfg["render_w"], cfg["render_h"], scene)
+
+        image_data, should_continue = self._execute_api_worker(scene, props, cfg, result, render_start)
+        if not should_continue:
+            return
 
         if self.test_break():
             render_overlay.stop_overlay()
             self.end_result(result, cancel=True)
             return
 
-        # --- Validate image data ---
         if not image_data or len(image_data) < 100:
             render_overlay.stop_overlay()
             self.end_result(result, cancel=True)
-            self.report({'ERROR'}, f"AI returned empty or invalid image ({len(image_data) if image_data else 0} bytes)")
+            img_size = len(image_data) if image_data else 0
+            self.report({'ERROR'}, f"AI returned empty or invalid image ({img_size} bytes)")
             return
 
-        # --- Display AI result directly in F12 render buffer (exact OCIO inverse view transform!) ---
         self.update_stats("", "Finalizing AI result...")
-        self._write_image_to_render_buffer(image_data, render_w, render_h, existing_result=result, scene=scene)
+        self._write_image_to_render_buffer(
+            image_data, cfg["render_w"], cfg["render_h"], existing_result=result, scene=scene
+        )
 
         elapsed = time.time() - render_start
         self.update_progress(1.0)
-        self.update_stats("", f"Nanode AI · {model_name}")
+        self.update_stats("", cfg["status_label"])
 
-        def _process_result_main_thread():
-            _finalize_render_in_main_thread(image_data, props.prompt, scene, elapsed)
-
-        threading_utils.execute_in_main_thread(_process_result_main_thread)
+        from . import threading_utils
+        threading_utils.execute_in_main_thread(
+            lambda: _finalize_render_in_main_thread(image_data, props.prompt, scene, elapsed)
+        )
 
     def _write_image_to_render_buffer(
         self, image_data: bytes, render_w: int, render_h: int, existing_result=None, scene=None
@@ -906,12 +1011,8 @@ def _display_srgb_to_scene_linear(rgb, scene=None):
     return _srgb_to_linear_rgb(c)
 
 
-def _decode_image_bytes_to_linear_rgba(image_data: bytes, render_w: int, render_h: int, scene=None):
-    """Decode sRGB PNG/JPG bytes into a flat float32 scene-linear premultiplied RGBA buffer for Blender Combined.rect."""
-    from array import array
+def _decode_with_pillow(image_data: bytes, render_w: int, render_h: int, scene=None):
     import numpy as np
-
-    # Fast path: Pillow (zero bpy.data.images lock overhead)
     try:
         from PIL import Image
         from io import BytesIO
@@ -930,9 +1031,39 @@ def _decode_image_bytes_to_linear_rgba(image_data: bytes, render_w: int, render_
                 arr[:, :, :3] *= arr[:, :, 3:4]
             return arr.ravel()
     except Exception:
-        pass
+        return None
 
-    # Fallback: bpy.data.images.load
+
+def _convert_blender_pixels_to_linear_rgba(arr, pixel_count: int, channels: int, scene=None):
+    import numpy as np
+
+    rgba = np.ones((pixel_count, 4), dtype=np.float32)
+    if channels >= 3:
+        rgba[:, :3] = _display_srgb_to_scene_linear(arr[:, :3], scene=scene)
+        if channels >= 4:
+            rgba[:, 3] = np.clip(arr[:, 3], 0.0, 1.0)
+            if float(rgba[:, 3].min()) < 0.999:
+                rgba[:, :3] *= rgba[:, 3:4]
+    else:
+        grey_rgb = np.repeat(arr[:, 0:1], 3, axis=1)
+        rgba[:, :3] = _display_srgb_to_scene_linear(grey_rgb, scene=scene)
+    return rgba.ravel()
+
+
+def _cleanup_temp_blender_image(temp_image, temp_path) -> None:
+    if temp_image and temp_image.name in bpy.data.images:
+        bpy.data.images.remove(temp_image)
+    if temp_path:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+
+
+def _decode_with_blender_image(image_data: bytes, render_w: int, render_h: int, scene=None):
+    from array import array
+    import numpy as np
+
     temp_path = None
     temp_image = None
     try:
@@ -950,25 +1081,19 @@ def _decode_image_bytes_to_linear_rgba(image_data: bytes, render_w: int, render_
         temp_image.pixels.foreach_get(source)
 
         arr = np.frombuffer(source, dtype=np.float32).reshape((pixel_count, channels))
-        rgba = np.ones((pixel_count, 4), dtype=np.float32)
-        if channels >= 3:
-            rgba[:, :3] = _display_srgb_to_scene_linear(arr[:, :3], scene=scene)
-            if channels >= 4:
-                rgba[:, 3] = np.clip(arr[:, 3], 0.0, 1.0)
-                if float(rgba[:, 3].min()) < 0.999:
-                    rgba[:, :3] *= rgba[:, 3:4]
-        else:
-            grey_rgb = np.repeat(arr[:, 0:1], 3, axis=1)
-            rgba[:, :3] = _display_srgb_to_scene_linear(grey_rgb, scene=scene)
-        return rgba.ravel()
+        return _convert_blender_pixels_to_linear_rgba(arr, pixel_count, channels, scene=scene)
     finally:
-        if temp_image and temp_image.name in bpy.data.images:
-            bpy.data.images.remove(temp_image)
-        if temp_path:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
+        _cleanup_temp_blender_image(temp_image, temp_path)
+
+
+def _decode_image_bytes_to_linear_rgba(image_data: bytes, render_w: int, render_h: int, scene=None):
+    """Decode sRGB PNG/JPG bytes into a flat float32 scene-linear premultiplied RGBA buffer for Blender Combined.rect."""
+    # Fast path: Pillow (zero bpy.data.images lock overhead)
+    decoded = _decode_with_pillow(image_data, render_w, render_h, scene=scene)
+    if decoded is not None:
+        return decoded
+    # Fallback: bpy.data.images.load
+    return _decode_with_blender_image(image_data, render_w, render_h, scene=scene)
 
 
 def _normalize_video_aspect_ratio(value: str) -> str:
@@ -1022,6 +1147,76 @@ def _format_video_job_status(job: dict) -> str:
     return f"Omni {status} ({credit_count} credits)"
 
 
+def _tag_all_areas_redraw() -> None:
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            area.tag_redraw()
+
+
+def _handle_omni_succeeded_job(scene, scene_name: str, job_id: int, output_url: str, history_item) -> None:
+    try:
+        from .video_director import load_video_result_to_sequencer
+        path = load_video_result_to_sequencer(
+            output_url,
+            job_id,
+            "Nanode Omni",
+            scene_name=scene_name,
+        )
+        if history_item:
+            history_item.filepath = path
+        _set_omni_status(
+            scene,
+            f"Omni video loaded in Blender: {os.path.basename(path)}",
+            job_id,
+            "",
+        )
+    except Exception as exc:
+        _set_omni_status(scene, f"Omni ready, load failed: {exc}", job_id, output_url)
+
+
+def _apply_omni_job_poll_response(scene, scene_name: str, job_id: int, response: dict) -> str:
+    from .video_director import record_video_job
+
+    job = response.get("job", response)
+    history_item = record_video_job(scene, job, source="OMNI_ENGINE")
+    status = str(job.get("status") or "unknown")
+    output_url = job.get("output_url") or ""
+    if status == "succeeded" and output_url:
+        _handle_omni_succeeded_job(scene, scene_name, job_id, output_url, history_item)
+    else:
+        _set_omni_status(scene, _format_video_job_status(job), job_id, output_url)
+    if "balance" in response and hasattr(scene, "gemini_render"):
+        scene.gemini_render.beta_balance = int(response.get("balance") or 0)
+    return status
+
+
+def _poll_omni_job_once(scene_name: str, job_id: int, generation: int):
+    if generation != _omni_runtime_generation:
+        _omni_polling_job_ids.discard(job_id)
+        return None
+    try:
+        from . import beta_api
+
+        scene = bpy.data.scenes.get(scene_name)
+        if not scene:
+            _omni_polling_job_ids.discard(job_id)
+            return None
+        response = beta_api.get_video_job(job_id)
+        status = _apply_omni_job_poll_response(scene, scene_name, job_id, response)
+        _tag_all_areas_redraw()
+
+        if status in {"succeeded", "failed"}:
+            _omni_polling_job_ids.discard(job_id)
+            return None
+        return 10.0
+    except Exception as exc:
+        scene = bpy.data.scenes.get(scene_name)
+        if scene:
+            _set_omni_status(scene, f"Omni polling failed: {exc}", job_id)
+        _omni_polling_job_ids.discard(job_id)
+        return None
+
+
 def _schedule_omni_job_poll(scene_name: str, job_id: int):
     job_id = int(job_id or 0)
     if job_id <= 0 or job_id in _omni_polling_job_ids:
@@ -1030,61 +1225,7 @@ def _schedule_omni_job_poll(scene_name: str, job_id: int):
     _omni_polling_job_ids.add(job_id)
 
     def _poll():
-        if generation != _omni_runtime_generation:
-            _omni_polling_job_ids.discard(job_id)
-            return None
-        try:
-            from . import beta_api
-
-            scene = bpy.data.scenes.get(scene_name)
-            if not scene:
-                _omni_polling_job_ids.discard(job_id)
-                return None
-            response = beta_api.get_video_job(job_id)
-            job = response.get("job", response)
-            from .video_director import record_video_job
-
-            history_item = record_video_job(scene, job, source="OMNI_ENGINE")
-            status = str(job.get("status") or "unknown")
-            output_url = job.get("output_url") or ""
-            if status == "succeeded" and output_url:
-                try:
-                    from .video_director import load_video_result_to_sequencer
-                    path = load_video_result_to_sequencer(
-                        output_url,
-                        job_id,
-                        "Nanode Omni",
-                        scene_name=scene_name,
-                    )
-                    if history_item:
-                        history_item.filepath = path
-                    _set_omni_status(
-                        scene,
-                        f"Omni video loaded in Blender: {os.path.basename(path)}",
-                        job_id,
-                        "",
-                    )
-                except Exception as exc:
-                    _set_omni_status(scene, f"Omni ready, load failed: {exc}", job_id, output_url)
-            else:
-                _set_omni_status(scene, _format_video_job_status(job), job_id, output_url)
-            if "balance" in response and hasattr(scene, "gemini_render"):
-                scene.gemini_render.beta_balance = int(response.get("balance") or 0)
-
-            for window in bpy.context.window_manager.windows:
-                for area in window.screen.areas:
-                    area.tag_redraw()
-
-            if status in {"succeeded", "failed"}:
-                _omni_polling_job_ids.discard(job_id)
-                return None
-            return 10.0
-        except Exception as exc:
-            scene = bpy.data.scenes.get(scene_name)
-            if scene:
-                _set_omni_status(scene, f"Omni polling failed: {exc}", job_id)
-            _omni_polling_job_ids.discard(job_id)
-            return None
+        return _poll_omni_job_once(scene_name, job_id, generation)
 
     bpy.app.timers.register(_poll, first_interval=5.0)
 
@@ -1236,35 +1377,44 @@ def _restore_viewport_state(space_data, state):
         space_data.region_3d.view_perspective = state["view_perspective"]
 
 
+def _set_existing_attrs(target, attr_values) -> None:
+    for attr, value in attr_values:
+        if hasattr(target, attr):
+            setattr(target, attr, value)
+
+
 def _configure_omni_viewport(space_data, source_mode: str):
-    overlay = space_data.overlay
     if source_mode == 'WORKBENCH':
         space_data.shading.type = 'SOLID'
-        if hasattr(space_data.shading, "light"):
-            space_data.shading.light = 'MATCAP'
-        if hasattr(space_data.shading, "show_cavity"):
-            space_data.shading.show_cavity = True
-        if hasattr(space_data.shading, "cavity_type"):
-            space_data.shading.cavity_type = 'WORLD'
-        if hasattr(space_data.shading, "cavity_ridge_factor"):
-            space_data.shading.cavity_ridge_factor = 2.5
-        if hasattr(space_data.shading, "cavity_valley_factor"):
-            space_data.shading.cavity_valley_factor = 1.0
+        _set_existing_attrs(
+            space_data.shading,
+            (
+                ("light", 'MATCAP'),
+                ("show_cavity", True),
+                ("cavity_type", 'WORLD'),
+                ("cavity_ridge_factor", 2.5),
+                ("cavity_valley_factor", 1.0),
+            ),
+        )
     else:
         space_data.shading.type = 'MATERIAL'
-        if hasattr(space_data.shading, "use_scene_lights"):
-            space_data.shading.use_scene_lights = True
-        if hasattr(space_data.shading, "use_scene_world"):
-            space_data.shading.use_scene_world = True
-        if hasattr(space_data.shading, "render_pass"):
-            space_data.shading.render_pass = 'COMBINED'
+        _set_existing_attrs(
+            space_data.shading,
+            (
+                ("use_scene_lights", True),
+                ("use_scene_world", True),
+                ("render_pass", 'COMBINED'),
+            ),
+        )
 
-    if hasattr(overlay, "show_overlays"):
-        overlay.show_overlays = False
-    if hasattr(space_data, "show_gizmo"):
-        space_data.show_gizmo = False
-    if hasattr(space_data, "show_gizmo_navigate"):
-        space_data.show_gizmo_navigate = False
+    _set_existing_attrs(space_data.overlay, (("show_overlays", False),))
+    _set_existing_attrs(
+        space_data,
+        (
+            ("show_gizmo", False),
+            ("show_gizmo_navigate", False),
+        ),
+    )
     if space_data.region_3d:
         space_data.region_3d.view_perspective = 'CAMERA'
 
@@ -1389,17 +1539,16 @@ def _schedule_local_omni_result(
 ) -> None:
     def _load_result():
         scene = bpy.data.scenes.get(scene_name)
-        if not scene:
-            return None
-        try:
-            from .video_director import load_video_path_to_sequencer, record_video_job
+        if scene:
+            try:
+                from .video_director import load_video_path_to_sequencer, record_video_job
 
-            load_video_path_to_sequencer(video_path, int(history_job["id"]), "Omni Personal", scene_name)
-            record_video_job(scene, history_job, source="OMNI_ENGINE", filepath=video_path)
-            suffix = f" ({interaction_id})" if interaction_id else ""
-            _set_omni_status(scene, f"Omni video loaded in Blender{suffix}")
-        except Exception as exc:
-            _set_omni_status(scene, f"Omni video ready, load failed: {exc}")
+                load_video_path_to_sequencer(video_path, int(history_job["id"]), "Omni Personal", scene_name)
+                record_video_job(scene, history_job, source="OMNI_ENGINE", filepath=video_path)
+                suffix = f" ({interaction_id})" if interaction_id else ""
+                _set_omni_status(scene, f"Omni video loaded in Blender{suffix}")
+            except Exception as exc:
+                _set_omni_status(scene, f"Omni video ready, load failed: {exc}")
         return None
 
     bpy.app.timers.register(_load_result, first_interval=0.2)
@@ -1710,6 +1859,69 @@ def reset_runtime_state():
     render_overlay.stop_overlay()
 
 
+def _trigger_omni_ai_render():
+    global _omni_autotrigger_pending
+    _omni_autotrigger_pending = False
+    try:
+        if not _omni_submission_active:
+            bpy.ops.banana.ai_render()
+    except Exception as e:
+        print(f"[NANODE OMNI] Auto-trigger failed: {e}")
+    return None
+
+
+def _resolve_omni_task_and_duration(props, media_type: str, capture_path: str) -> tuple[str, int, bool]:
+    duration = int(getattr(props, "omni_duration", "") or "10")
+    if media_type == 'video':
+        task = 'edit'
+    elif media_type == 'image_sequence':
+        task = 'auto'
+    else:
+        task = 'image_to_video'
+
+    match_source_duration = media_type == 'video'
+    if match_source_duration:
+        try:
+            from . import video_director
+
+            duration = video_director._nearest_omni_duration(
+                video_director._probe_video_duration_seconds(capture_path)
+            )
+        except Exception as exc:
+            print(f"[NANODE OMNI] Could not detect source duration; using {duration}s for pricing: {exc}")
+    return task, duration, match_source_duration
+
+
+def _get_style_reference_name(props) -> str:
+    if props.use_style_reference and props.style_reference_image:
+        return props.style_reference_image.name
+    return ""
+
+
+def _build_omni_render_request(props) -> dict:
+    capture_path = _pre_capture['path']
+    media_type = _pre_capture.get('media_type', 'image')
+    task, duration, match_source_duration = _resolve_omni_task_and_duration(props, media_type, capture_path)
+    return {
+        "capture_path": capture_path,
+        "debug_path": _pre_capture.get('debug_path') or "",
+        "reference_paths": list(_pre_capture.get('reference_paths') or []),
+        "style_reference_index": _pre_capture.get('style_reference_index'),
+        "media_type": media_type,
+        "request_id": _pre_capture.get('request_id') or uuid.uuid4().hex,
+        "duration": duration,
+        "task": task,
+        "match_source_duration": match_source_duration,
+    }
+
+
+def _populate_omni_model_params(req: dict, props) -> None:
+    req["omni_prompt"] = _build_omni_prompt(props.prompt, req["media_type"], req["style_reference_index"])
+    req["aspect_ratio"] = _normalize_video_aspect_ratio(getattr(props, "omni_aspect_ratio", "16:9"))
+    raw_omni_model = getattr(props, "omni_model", DEFAULT_VIDEO_MODEL) or DEFAULT_VIDEO_MODEL
+    req["omni_model"] = raw_omni_model if is_omni_model(raw_omni_model) else DEFAULT_VIDEO_MODEL
+
+
 class NanodeOmniRenderEngine(bpy.types.RenderEngine):
     """Omni video engine that turns rough Blender motion into a Nanode video job."""
     bl_idname = 'NANODE_OMNI'
@@ -1719,185 +1931,154 @@ class NanodeOmniRenderEngine(bpy.types.RenderEngine):
     bl_use_eevee_viewport = True
     bl_use_gpu_context = False
 
-    def render(self, depsgraph):
+    def _abort_omni_animation(self, scene):
+        message = "Render Animation is disabled for Omni Engine. Use Render Omni Video once."
+        live_scene = bpy.data.scenes.get(scene.name)
+        if live_scene and hasattr(live_scene, "gemini_render"):
+            live_scene.gemini_render.omni_status = message
+        _cleanup_capture()
+        _finish_omni_submission()
+        self.report({'ERROR'}, message)
+        raise RuntimeError(message)
+
+    def _handle_missing_precapture(self, scene) -> None:
         global _omni_autotrigger_pending
-        scene = depsgraph.scene
-        props = scene.gemini_render if hasattr(scene, 'gemini_render') else None
+        render_w = int(scene.render.resolution_x * scene.render.resolution_percentage / 100)
+        render_h = int(scene.render.resolution_y * scene.render.resolution_percentage / 100)
+        result = self.begin_result(0, 0, render_w, render_h)
+        self.end_result(result)
 
-        if self.is_preview:
+        if _omni_autotrigger_pending or _omni_submission_active:
             return
+        _omni_autotrigger_pending = True
+        bpy.app.timers.register(_trigger_omni_ai_render, first_interval=0.5)
 
-        if not props:
-            self.report({'ERROR'}, "Nanode properties not found")
-            return
+    def _run_direct_generation(self, scene, props, token: str, req: dict) -> None:
+        from . import gemini_api
 
-        if self.is_animation:
-            message = "Render Animation is disabled for Omni Engine. Use Render Omni Video once."
-            live_scene = bpy.data.scenes.get(scene.name)
-            if live_scene and hasattr(live_scene, "gemini_render"):
-                live_scene.gemini_render.omni_status = message
-            _cleanup_capture()
-            _finish_omni_submission()
-            self.report({'ERROR'}, message)
-            raise RuntimeError(message)
+        self.update_stats("", "Generating Omni video with personal Google API...")
+        _set_omni_status(scene, "Generating with personal Google API...", output_url="")
+        is_video = req["media_type"] == 'video'
+        video_bytes, interaction_id = gemini_api.generate_omni_video_direct(
+            api_key=token,
+            prompt=req["omni_prompt"],
+            task=req["task"],
+            duration_seconds=req["duration"],
+            aspect_ratio=req["aspect_ratio"],
+            input_image_path=None if is_video else req["capture_path"],
+            reference_image_paths=req["reference_paths"],
+            video_path=req["capture_path"] if is_video else None,
+            match_source_duration=req["match_source_duration"],
+            model=req["omni_model"],
+        )
+        output_path = _persist_omni_result(video_bytes)
+        local_job = {
+            "entry_id": f"local:{int(time.time() * 1000)}",
+            "id": int(time.time()),
+            "model": req["omni_model"],
+            "task": req["task"],
+            "status": "succeeded",
+            "duration_seconds": req["duration"],
+            "resolution": "720p",
+            "aspect_ratio": req["aspect_ratio"],
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "user_prompt": props.prompt,
+            "source_video_path": req["debug_path"],
+            "style_reference_name": _get_style_reference_name(props),
+        }
+        _schedule_local_omni_result(scene.name, output_path, interaction_id, local_job)
+        _set_omni_status(scene, "Omni video ready; loading preview...")
+        self.update_stats("", "Omni video generated")
 
-        if not _pre_capture.get('ready') or not _pre_capture.get('path') or _pre_capture.get('engine') != 'NANODE_OMNI':
-            render_w = int(scene.render.resolution_x * scene.render.resolution_percentage / 100)
-            render_h = int(scene.render.resolution_y * scene.render.resolution_percentage / 100)
+    def _run_server_generation(self, scene, props, req: dict) -> None:
+        from . import beta_api
+        from .video_director import record_video_job
+
+        self.update_stats("", "Queueing Omni video job...")
+        _set_omni_status(scene, "Queueing Omni video...", output_url="")
+        is_video = req["media_type"] == 'video'
+        response = beta_api.create_video_job(
+            prompt=req["omni_prompt"],
+            model=req["omni_model"],
+            task=req["task"],
+            duration_seconds=req["duration"],
+            resolution="720p",
+            aspect_ratio=req["aspect_ratio"],
+            input_image_path=None if is_video else req["capture_path"],
+            reference_image_paths=req["reference_paths"],
+            video_path=req["capture_path"] if is_video else None,
+            request_id=req["request_id"],
+            match_source_duration=req["match_source_duration"],
+        )
+        job = response.get("job", response)
+        job["user_prompt"] = props.prompt
+        job["source_video_path"] = req["debug_path"]
+        job["style_reference_name"] = _get_style_reference_name(props)
+        job_id = int(job.get("id") or 0)
+        credit_cost = int(job.get("credit_cost") or 0)
+        status = f"Omni job queued ({credit_cost} credits)"
+        if req["debug_path"]:
+            status = f"{status}. Source saved: {req['debug_path']}"
+        _set_omni_status(scene, status, job_id, job.get("output_url") or "")
+        record_video_job(scene, job, source="OMNI_ENGINE")
+        _schedule_omni_job_poll(scene.name, job_id)
+        if "balance" in response:
+            props.beta_balance = int(response.get("balance") or 0)
+        self.update_stats("", f"Omni job #{job_id} queued")
+
+    def _write_omni_preview_buffer(self, scene, capture_path: str, media_type: str) -> None:
+        render_w = int(scene.render.resolution_x * scene.render.resolution_percentage / 100)
+        render_h = int(scene.render.resolution_y * scene.render.resolution_percentage / 100)
+        if media_type != 'video':
+            with open(capture_path, "rb") as file:
+                image_data = file.read()
+            self._write_image_to_render_buffer(image_data, render_w, render_h, scene=scene)
+        else:
             result = self.begin_result(0, 0, render_w, render_h)
             self.end_result(result)
 
-            if _omni_autotrigger_pending or _omni_submission_active:
-                return
+    def _report_omni_beta_error(self, scene, exc) -> None:
+        from . import beta_api
 
-            _omni_autotrigger_pending = True
+        message = LOGIN_EXPIRED_MSG if beta_api.is_invalid_token_error(exc) else f"Omni server error: {exc.message}"
+        _set_omni_status(scene, message)
+        self.report({'ERROR'}, message)
 
-            def _trigger_proper_render():
-                global _omni_autotrigger_pending
-                _omni_autotrigger_pending = False
-                try:
-                    if not _omni_submission_active:
-                        bpy.ops.banana.ai_render()
-                except Exception as e:
-                    print(f"[NANODE OMNI] Auto-trigger failed: {e}")
-                return None
+    def render(self, depsgraph):
+        scene = depsgraph.scene
+        props = getattr(scene, 'gemini_render', None)
 
-            bpy.app.timers.register(_trigger_proper_render, first_interval=0.5)
+        if self.is_preview:
+            return
+        if not props:
+            self.report({'ERROR'}, "Nanode properties not found")
+            return
+        if self.is_animation:
+            self._abort_omni_animation(scene)
+        if not _has_ready_pre_capture('NANODE_OMNI'):
+            self._handle_missing_precapture(scene)
             return
 
-        capture_path = _pre_capture['path']
-        debug_path = _pre_capture.get('debug_path') or ""
-        reference_paths = list(_pre_capture.get('reference_paths') or [])
-        style_reference_index = _pre_capture.get('style_reference_index')
-        media_type = _pre_capture.get('media_type', 'image')
-        request_id = _pre_capture.get('request_id') or uuid.uuid4().hex
-        duration = int(getattr(props, "omni_duration", "") or "10")
-        if media_type == 'video':
-            task = 'edit'
-        elif media_type == 'image_sequence':
-            task = 'auto'
-        else:
-            task = 'image_to_video'
-        match_source_duration = media_type == 'video'
-        if match_source_duration:
-            try:
-                from . import video_director
+        req = _build_omni_render_request(props)
 
-                duration = video_director._nearest_omni_duration(
-                    video_director._probe_video_duration_seconds(capture_path)
-                )
-            except Exception as exc:
-                print(f"[NANODE OMNI] Could not detect source duration; using {duration}s for pricing: {exc}")
-
-        from . import beta_api, gemini_api
+        from . import beta_api
 
         try:
-            prefs = bpy.context.preferences.addons.get(__package__)
-            token = prefs.preferences.beta_token.strip() if prefs else ""
-            omni_prompt = _build_omni_prompt(
-                props.prompt,
-                media_type,
-                style_reference_index,
-            )
-            aspect_ratio = _normalize_video_aspect_ratio(getattr(props, "omni_aspect_ratio", "16:9"))
-            raw_omni_model = getattr(props, "omni_model", DEFAULT_VIDEO_MODEL) or DEFAULT_VIDEO_MODEL
-            omni_model = raw_omni_model if is_omni_model(raw_omni_model) else DEFAULT_VIDEO_MODEL
+            token, _ = _read_addon_beta_token()
+            _populate_omni_model_params(req, props)
 
             if auth_utils.is_google_api_key(token):
-                self.update_stats("", "Generating Omni video with personal Google API...")
-                _set_omni_status(scene, "Generating with personal Google API...", output_url="")
-                video_bytes, interaction_id = gemini_api.generate_omni_video_direct(
-                    api_key=token,
-                    prompt=omni_prompt,
-                    task=task,
-                    duration_seconds=duration,
-                    aspect_ratio=aspect_ratio,
-                    input_image_path=capture_path if media_type != 'video' else None,
-                    reference_image_paths=reference_paths,
-                    video_path=capture_path if media_type == 'video' else None,
-                    match_source_duration=match_source_duration,
-                    model=omni_model,
-                )
-                output_path = _persist_omni_result(video_bytes)
-                local_job = {
-                    "entry_id": f"local:{int(time.time() * 1000)}",
-                    "id": int(time.time()),
-                    "model": omni_model,
-                    "task": task,
-                    "status": "succeeded",
-                    "duration_seconds": duration,
-                    "resolution": "720p",
-                    "aspect_ratio": aspect_ratio,
-                    "created_at": datetime.now().isoformat(timespec="seconds"),
-                    "user_prompt": props.prompt,
-                    "source_video_path": debug_path,
-                    "style_reference_name": (
-                        props.style_reference_image.name
-                        if props.use_style_reference and props.style_reference_image
-                        else ""
-                    ),
-                }
-                _schedule_local_omni_result(scene.name, output_path, interaction_id, local_job)
-                _set_omni_status(scene, "Omni video ready; loading preview...")
-                self.update_stats("", "Omni video generated")
+                self._run_direct_generation(scene, props, token, req)
             else:
-                self.update_stats("", "Queueing Omni video job...")
-                _set_omni_status(scene, "Queueing Omni video...", output_url="")
-                response = beta_api.create_video_job(
-                    prompt=omni_prompt,
-                    model=omni_model,
-                    task=task,
-                    duration_seconds=duration,
-                    resolution="720p",
-                    aspect_ratio=aspect_ratio,
-                    input_image_path=capture_path if media_type != 'video' else None,
-                    reference_image_paths=reference_paths,
-                    video_path=capture_path if media_type == 'video' else None,
-                    request_id=request_id,
-                    match_source_duration=match_source_duration,
-                )
-                job = response.get("job", response)
-                job["user_prompt"] = props.prompt
-                job["source_video_path"] = debug_path
-                job["style_reference_name"] = (
-                    props.style_reference_image.name
-                    if props.use_style_reference and props.style_reference_image
-                    else ""
-                )
-                job_id = int(job.get("id") or 0)
-                credit_cost = int(job.get("credit_cost") or 0)
-                status = f"Omni job queued ({credit_cost} credits)"
-                if debug_path:
-                    status = f"{status}. Source saved: {debug_path}"
-                _set_omni_status(scene, status, job_id, job.get("output_url") or "")
-                from .video_director import record_video_job
+                self._run_server_generation(scene, props, req)
 
-                record_video_job(scene, job, source="OMNI_ENGINE")
-                _schedule_omni_job_poll(scene.name, job_id)
-                if "balance" in response:
-                    props.beta_balance = int(response.get("balance") or 0)
-                self.update_stats("", f"Omni job #{job_id} queued")
-
-            render_w = int(scene.render.resolution_x * scene.render.resolution_percentage / 100)
-            render_h = int(scene.render.resolution_y * scene.render.resolution_percentage / 100)
-            if media_type != 'video':
-                with open(capture_path, "rb") as file:
-                    image_data = file.read()
-                self._write_image_to_render_buffer(image_data, render_w, render_h, scene=scene)
-            else:
-                result = self.begin_result(0, 0, render_w, render_h)
-                self.end_result(result)
-
+            self._write_omni_preview_buffer(scene, req["capture_path"], req["media_type"])
         except beta_api.BetaAPIError as exc:
-            if beta_api.is_invalid_token_error(exc):
-                message = LOGIN_EXPIRED_MSG
-            else:
-                message = f"Omni server error: {exc.message}"
-            _set_omni_status(scene, message)
-            self.report({'ERROR'}, message)
+            self._report_omni_beta_error(scene, exc)
         except Exception as exc:
-            _set_omni_status(scene, f"Omni failed: {exc}")
-            self.report({'ERROR'}, f"Omni failed: {exc}")
+            err_msg = f"Omni failed: {exc}"
+            _set_omni_status(scene, err_msg)
+            self.report({'ERROR'}, err_msg)
         finally:
             _cleanup_capture()
             _finish_omni_submission()
@@ -1906,18 +2087,8 @@ class NanodeOmniRenderEngine(bpy.types.RenderEngine):
         return NanoBananaRenderEngine._write_image_to_render_buffer(self, image_data, render_w, render_h, scene=scene)
 
 
-def _finalize_render_in_main_thread(image_data: bytes, prompt: str, scene, elapsed: float):
-    """Helper executed in main thread to load image datablock and swap viewer with zero reveal lag."""
-    import tempfile
-    import os
+def _load_result_image_datablock(image_data: bytes):
     temp_path = None
-
-    def _deferred_save_history():
-        try:
-            _save_render_to_history(image_data, prompt, scene)
-        except Exception as exc:
-            print(f"[NANO BANANA] History save error: {exc}")
-
     try:
         with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
             f.write(image_data)
@@ -1933,16 +2104,49 @@ def _finalize_render_in_main_thread(image_data: bytes, prompt: str, scene, elaps
         if result_img.channels == 4 and hasattr(result_img, "alpha_mode"):
             result_img.alpha_mode = 'STRAIGHT'
         result_img.pack()
-
-        _pre_capture['result_image'] = result_img_name
+        return result_img_name
     except Exception as e:
         print(f"[NANO BANANA] Error loading AI result into Blender: {e}")
+        return None
     finally:
         if temp_path:
             try:
                 os.unlink(temp_path)
             except OSError:
                 pass
+
+
+def _is_render_result_image(img) -> bool:
+    if img is None:
+        return False
+    return getattr(img, 'type', '') == 'RENDER_RESULT' or getattr(img, 'name', '') == _RENDER_RESULT_NAME
+
+
+def _swap_area_render_result_spaces(window, area, ai_img) -> None:
+    for space in area.spaces:
+        if space.type == 'IMAGE_EDITOR' and _is_render_result_image(getattr(space, 'image', None)):
+            _swap_image_preserving_rect(window, area, space, ai_img)
+            area.tag_redraw()
+
+
+def _swap_render_result_editors_to_image(ai_img) -> None:
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'IMAGE_EDITOR':
+                _swap_area_render_result_spaces(window, area, ai_img)
+
+
+def _finalize_render_in_main_thread(image_data: bytes, prompt: str, scene, elapsed: float):
+    """Helper executed in main thread to load image datablock and swap viewer with zero reveal lag."""
+    def _deferred_save_history():
+        try:
+            _save_render_to_history(image_data, prompt, scene)
+        except Exception as exc:
+            print(f"[NANO BANANA] History save error: {exc}")
+
+    loaded_name = _load_result_image_datablock(image_data)
+    if loaded_name:
+        _pre_capture['result_image'] = loaded_name
 
     if hasattr(scene, 'gemini_render'):
         scene.gemini_render.status_text = f"Done in {elapsed:.1f}s"
@@ -1951,19 +2155,9 @@ def _finalize_render_in_main_thread(image_data: bytes, prompt: str, scene, elaps
     result_img_name = _pre_capture.get('result_image')
     if result_img_name and result_img_name in bpy.data.images:
         ai_img = bpy.data.images[result_img_name]
-        for window in bpy.context.window_manager.windows:
-            for area in window.screen.areas:
-                if area.type == 'IMAGE_EDITOR':
-                    for space in area.spaces:
-                        img = getattr(space, 'image', None)
-                        is_rr = img is not None and (
-                            getattr(img, 'type', '') == 'RENDER_RESULT' or getattr(img, 'name', '') == 'Render Result'
-                        )
-                        if space.type == 'IMAGE_EDITOR' and is_rr:
-                            _swap_image_preserving_rect(window, area, space, ai_img)
-                            area.tag_redraw()
+        _swap_render_result_editors_to_image(ai_img)
         render_overlay.trigger_reveal_transition(
-            target_image_names={ai_img.name, "Render Result"},
+            target_image_names={ai_img.name, _RENDER_RESULT_NAME},
             match_render_result=True,
             on_complete=_deferred_save_history,
         )
@@ -2032,6 +2226,17 @@ def _save_render_to_history(image_data: bytes, user_prompt: str, scene):
 # These are standard panels (Output, Scene, View Layer, etc.) that need
 # our engine added to their COMPAT_ENGINES to appear when Nano Banana is selected.
 
+def _is_compatible_standard_panel(panel, exclude_panels: set[str]) -> bool:
+    if panel is None or not hasattr(panel, 'COMPAT_ENGINES') or not hasattr(panel, 'bl_context'):
+        return False
+    # Include panels from all standard Blender tabs EXCEPT the Render tab
+    if getattr(panel, 'bl_context', '') == 'render':
+        return False
+    if getattr(panel, 'bl_idname', '') in exclude_panels:
+        return False
+    return 'BLENDER_EEVEE' in panel.COMPAT_ENGINES or 'BLENDER_EEVEE_NEXT' in panel.COMPAT_ENGINES
+
+
 def get_standard_panels():
     """Find standard Blender panels that should be visible with our engine."""
     exclude_panels = {
@@ -2044,22 +2249,8 @@ def get_standard_panels():
     panels = []
     for attr_name in dir(bpy.types):
         panel = getattr(bpy.types, attr_name, None)
-        if panel is None:
-            continue
-        if not hasattr(panel, 'COMPAT_ENGINES'):
-            continue
-        if not hasattr(panel, 'bl_context'):
-            continue
-
-        # Include panels from all standard Blender tabs EXCEPT the Render tab
-        # (Nano Banana provides its own UI for the Render tab)
-        bl_context = getattr(panel, 'bl_context', '')
-        if bl_context != 'render':
-            if hasattr(panel, 'bl_idname') and panel.bl_idname in exclude_panels:
-                continue
-            # Only include panels that already work with EEVEE
-            if 'BLENDER_EEVEE' in panel.COMPAT_ENGINES or 'BLENDER_EEVEE_NEXT' in panel.COMPAT_ENGINES:
-                panels.append(panel)
+        if _is_compatible_standard_panel(panel, exclude_panels):
+            panels.append(panel)
 
     return panels
 
@@ -2072,29 +2263,40 @@ _registered_panels = []
 _last_engine = [None]
 
 
+def _configure_eevee_view3d_area(area) -> None:
+    for space in area.spaces:
+        if space.type == 'VIEW_3D':
+            space.shading.type = 'MATERIAL'
+            _set_existing_attrs(
+                space.shading,
+                (
+                    ('render_pass', 'COMBINED'),
+                    ('use_scene_lights', True),
+                ),
+            )
+    area.tag_redraw()
+
+
+def _init_eevee_viewport_shading() -> None:
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'VIEW_3D':
+                _configure_eevee_view3d_area(area)
+                return
+
+
 def _on_engine_switch(scene):
     """Initialize viewport when user first switches to Nano Banana engine.
     Sets the viewport shading to match the current render_mode so the
     viewport is never blank on first selection."""
     try:
-        props = scene.gemini_render if hasattr(scene, 'gemini_render') else None
+        props = getattr(scene, 'gemini_render', None)
         if not props:
             return
 
         if props.render_mode == 'EEVEE':
             # Regular Render — show Material Preview with Combined pass
-            for window in bpy.context.window_manager.windows:
-                for area in window.screen.areas:
-                    if area.type == 'VIEW_3D':
-                        for space in area.spaces:
-                            if space.type == 'VIEW_3D':
-                                space.shading.type = 'MATERIAL'
-                                if hasattr(space.shading, 'render_pass'):
-                                    space.shading.render_pass = 'COMBINED'
-                                if hasattr(space.shading, 'use_scene_lights'):
-                                    space.shading.use_scene_lights = True
-                        area.tag_redraw()
-                        return
+            _init_eevee_viewport_shading()
         else:
             # Depth Map — show Material Preview with Mist pass
             from . import ui_panel

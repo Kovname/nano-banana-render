@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 import os
 import shutil
 import tempfile
@@ -329,6 +330,45 @@ def _video_entry_id(job: dict) -> str:
     return f"job:{job_id}" if job_id else ""
 
 
+_VIDEO_HISTORY_STR_FIELDS = (
+    ("model", ("model",), ""),
+    ("task", ("task",), ""),
+    ("status", ("status",), "queued"),
+    ("output_url", ("output_url",), ""),
+    ("created_at", ("created_at",), ""),
+    ("resolution", ("resolution",), ""),
+    ("aspect_ratio", ("aspect_ratio",), ""),
+    ("error", ("error",), ""),
+    ("prompt", ("user_prompt", "prompt"), ""),
+    ("source_video_path", ("source_video_path",), ""),
+    ("style_reference_name", ("style_reference_name",), ""),
+)
+_VIDEO_HISTORY_INT_FIELDS = (
+    ("job_id", ("id", "job_id")),
+    ("duration_seconds", ("duration_seconds",)),
+    ("credit_cost", ("reserved_credits", "credit_cost")),
+)
+
+
+def _first_truthy_job_value(job: dict, keys: tuple[str, ...], fallback):
+    for key in keys:
+        value = job.get(key)
+        if value:
+            return value
+    return fallback
+
+
+def _populate_video_history_entry(entry, job: dict, filepath: str) -> None:
+    for attr, keys, default in _VIDEO_HISTORY_STR_FIELDS:
+        fallback = getattr(entry, attr) or default
+        setattr(entry, attr, str(_first_truthy_job_value(job, keys, fallback)))
+    for attr, keys in _VIDEO_HISTORY_INT_FIELDS:
+        fallback = getattr(entry, attr) or 0
+        setattr(entry, attr, int(_first_truthy_job_value(job, keys, fallback)))
+    if filepath:
+        entry.filepath = filepath
+
+
 def record_video_job(scene, job: dict, source: str = "DIRECTOR", filepath: str = ""):
     props = getattr(scene, "nanode_video_director", None) if scene else None
     if not props:
@@ -345,26 +385,7 @@ def record_video_job(scene, job: dict, source: str = "DIRECTOR", filepath: str =
     elif source and entry.source in {"", "SERVER"}:
         entry.source = source
 
-    entry.job_id = int(job.get("id") or job.get("job_id") or entry.job_id or 0)
-    entry.model = str(job.get("model") or entry.model or "")
-    entry.task = str(job.get("task") or entry.task or "")
-    entry.status = str(job.get("status") or entry.status or "queued")
-    entry.output_url = str(job.get("output_url") or entry.output_url or "")
-    entry.created_at = str(job.get("created_at") or entry.created_at or "")
-    entry.duration_seconds = int(job.get("duration_seconds") or entry.duration_seconds or 0)
-    entry.resolution = str(job.get("resolution") or entry.resolution or "")
-    entry.aspect_ratio = str(job.get("aspect_ratio") or entry.aspect_ratio or "")
-    entry.credit_cost = int(
-        job.get("reserved_credits") or job.get("credit_cost") or entry.credit_cost or 0
-    )
-    entry.error = str(job.get("error") or entry.error or "")
-    entry.prompt = str(job.get("user_prompt") or job.get("prompt") or entry.prompt or "")
-    entry.source_video_path = str(job.get("source_video_path") or entry.source_video_path or "")
-    entry.style_reference_name = str(
-        job.get("style_reference_name") or entry.style_reference_name or ""
-    )
-    if filepath:
-        entry.filepath = filepath
+    _populate_video_history_entry(entry, job, filepath)
     return entry
 
 
@@ -764,51 +785,58 @@ class NanodeOTClearVideoImage(Operator):
         return {'FINISHED'}
 
 
+def _export_image_pil(image: bpy.types.Image, path: str) -> None:
+    from PIL import Image as PILImage
+    import numpy as np
+
+    width, height = image.size
+    if width <= 0 or height <= 0:
+        raise RuntimeError("Image has no pixel data")
+    pixels = np.asarray(image.pixels[:], dtype=np.float32).reshape((height, width, image.channels))
+    pixels = np.clip(np.flip(pixels, axis=0), 0.0, 1.0)
+    data = (pixels * 255.0 + 0.5).astype(np.uint8)
+    if image.channels >= 4:
+        output = PILImage.fromarray(data[:, :, :4], "RGBA")
+    else:
+        rgb = data[:, :, :3]
+        if rgb.shape[2] == 1:
+            rgb = np.repeat(rgb, 3, axis=2)
+        elif rgb.shape[2] == 2:
+            rgb = np.concatenate((rgb, rgb[:, :, :1]), axis=2)
+        output = PILImage.fromarray(rgb, "RGB")
+    output.save(path, "PNG")
+
+
+def _export_image_save_render(image: bpy.types.Image, path: str) -> None:
+    scene = bpy.context.scene
+    settings = scene.render.image_settings
+    original = {
+        "media_type": getattr(settings, "media_type", None),
+        "file_format": settings.file_format,
+        "color_mode": settings.color_mode,
+        "color_depth": settings.color_depth,
+    }
+    try:
+        if hasattr(settings, "media_type"):
+            settings.media_type = 'IMAGE'
+        settings.file_format = 'PNG'
+        settings.color_mode = 'RGBA' if image.channels >= 4 else 'RGB'
+        settings.color_depth = '8'
+        image.save_render(path, scene=scene)
+    finally:
+        if original["media_type"] is not None:
+            settings.media_type = original["media_type"]
+        settings.file_format = original["file_format"]
+        settings.color_mode = original["color_mode"]
+        settings.color_depth = original["color_depth"]
+
+
 def _export_image(image: bpy.types.Image, temp_dir: str, filename: str) -> str:
     path = os.path.join(temp_dir, filename)
     try:
-        from PIL import Image as PILImage
-        import numpy as np
-
-        width, height = image.size
-        if width <= 0 or height <= 0:
-            raise RuntimeError("Image has no pixel data")
-        pixels = np.asarray(image.pixels[:], dtype=np.float32).reshape((height, width, image.channels))
-        pixels = np.flip(pixels, axis=0)
-        pixels = np.clip(pixels, 0.0, 1.0)
-        data = (pixels * 255.0 + 0.5).astype(np.uint8)
-        if image.channels >= 4:
-            output = PILImage.fromarray(data[:, :, :4], "RGBA")
-        else:
-            rgb = data[:, :, :3]
-            if rgb.shape[2] == 1:
-                rgb = np.repeat(rgb, 3, axis=2)
-            elif rgb.shape[2] == 2:
-                rgb = np.concatenate((rgb, rgb[:, :, :1]), axis=2)
-            output = PILImage.fromarray(rgb, "RGB")
-        output.save(path, "PNG")
+        _export_image_pil(image, path)
     except Exception:
-        scene = bpy.context.scene
-        settings = scene.render.image_settings
-        original = {
-            "media_type": getattr(settings, "media_type", None),
-            "file_format": settings.file_format,
-            "color_mode": settings.color_mode,
-            "color_depth": settings.color_depth,
-        }
-        try:
-            if hasattr(settings, "media_type"):
-                settings.media_type = 'IMAGE'
-            settings.file_format = 'PNG'
-            settings.color_mode = 'RGBA' if image.channels >= 4 else 'RGB'
-            settings.color_depth = '8'
-            image.save_render(path, scene=scene)
-        finally:
-            if original["media_type"] is not None:
-                settings.media_type = original["media_type"]
-            settings.file_format = original["file_format"]
-            settings.color_mode = original["color_mode"]
-            settings.color_depth = original["color_depth"]
+        _export_image_save_render(image, path)
 
     if not os.path.isfile(path) or os.path.getsize(path) < 128:
         raise RuntimeError(f"Could not export {image.name}")
@@ -908,6 +936,174 @@ def _model_validation_error(props) -> str:
     return ""
 
 
+def _report_director_error(operator, props, message: str) -> None:
+    if props is not None:
+        props.status = message
+    operator.report({'ERROR'}, message)
+
+
+def _check_nanode_account_for_director(operator, context, props) -> bool:
+    try:
+        account = beta_api.validate_nanode_token()
+        if "balance" in account and hasattr(context.scene, "gemini_render"):
+            context.scene.gemini_render.beta_balance = int(account.get("balance") or 0)
+        return True
+    except beta_api.BetaAPIError as exc:
+        msg = (
+            LOGIN_EXPIRED_MSG
+            if beta_api.is_invalid_token_error(exc)
+            else f"Nanode server check failed: {exc.message}"
+        )
+        _report_director_error(operator, props, msg)
+        return False
+
+
+def _validate_director_job_request(operator, context, props):
+    token = _get_configured_token(context)
+    is_nanode = auth_utils.is_nanode_token(token)
+    is_personal = auth_utils.is_google_api_key(token)
+    if not is_nanode and not is_personal:
+        _report_director_error(operator, props, "Nanode Login or Personal Google API Key required")
+        return None
+    if is_personal and not is_omni_model(props.model):
+        _report_director_error(operator, props, "Personal Google API mode supports Gemini Omni in Video Director")
+        return None
+    user_prompt = props.prompt.strip()
+    if len(user_prompt) < 3:
+        _report_director_error(operator, props, "Enter a video prompt")
+        return None
+    validation_error = _model_validation_error(props)
+    if validation_error:
+        _report_director_error(operator, props, validation_error)
+        return None
+    duration = _effective_duration(props)
+    cost = get_video_cost(props.model, props.task, props.resolution, duration)
+    if cost is None:
+        _report_director_error(operator, props, "Selected model does not support this resolution")
+        return None
+    if is_nanode and not _check_nanode_account_for_director(operator, context, props):
+        return None
+    return {
+        "token": token,
+        "is_personal": is_personal,
+        "user_prompt": user_prompt,
+        "duration": duration,
+        "cost": cost,
+    }
+
+
+def _export_director_reference_images(props, temp_dir: str) -> list[str]:
+    paths: list[str] = []
+    for index, image in enumerate(
+        (props.reference_image, props.reference_image_2, props.reference_image_3), start=1
+    ):
+        if image:
+            paths.append(_export_image(image, temp_dir, f"reference_{index}.png"))
+    return paths
+
+
+def _apply_omni_media_prompt_and_video(props, temp_dir: str, prompt: str, reference_paths: list[str]) -> tuple[str, str | None]:
+    if not is_omni_model(props.model):
+        return prompt, None
+    if props.task in {'image_to_video', 'reference_to_video'}:
+        return _build_omni_media_prompt(prompt, props.task, len(reference_paths)), None
+    if props.task == 'edit':
+        video_path = bpy.path.abspath(props.source_video_path)
+        if props.use_style_reference and props.style_reference_image:
+            reference_paths.append(_export_image(props.style_reference_image, temp_dir, "style_reference.png"))
+        return _build_video_edit_prompt(prompt, bool(reference_paths)), video_path
+    return prompt, None
+
+
+def _prepare_director_media_payload(props, temp_dir: str, user_prompt: str) -> dict:
+    first_path = _export_image(props.input_image, temp_dir, "first.png") if props.task in {'image_to_video', 'first_last'} else None
+    last_path = _export_image(props.last_frame_image, temp_dir, "last.png") if props.task == 'first_last' else None
+    api_task = 'image_to_video' if props.task == 'first_last' else props.task
+    reference_paths = _export_director_reference_images(props, temp_dir) if props.task == 'reference_to_video' else []
+    prompt, video_path = _apply_omni_media_prompt_and_video(props, temp_dir, user_prompt, reference_paths)
+
+    style_name = props.style_reference_image.name if (props.use_style_reference and props.style_reference_image) else ""
+    return {
+        "prompt": prompt,
+        "user_prompt": user_prompt,
+        "api_task": api_task,
+        "first_path": first_path,
+        "last_path": last_path,
+        "reference_paths": reference_paths,
+        "video_path": video_path,
+        "style_reference_name": style_name,
+        "match_source_duration": bool(is_omni_model(props.model) and props.task == 'edit' and props.match_source_duration),
+    }
+
+
+def _submit_personal_director_job(operator, context, props, req: dict, payload: dict) -> set:
+    props.status = "Generating with Personal Google API..."
+    video_bytes, interaction_id = gemini_api.generate_omni_video_direct(
+        api_key=req["token"],
+        prompt=payload["prompt"],
+        task=payload["api_task"],
+        aspect_ratio=props.aspect_ratio,
+        duration_seconds=req["duration"],
+        input_image_path=payload["first_path"],
+        reference_image_paths=payload["reference_paths"],
+        video_path=payload["video_path"],
+        match_source_duration=payload["match_source_duration"],
+        model=props.model,
+    )
+    output_path = _save_direct_video(video_bytes)
+    local_id = int(time.time())
+    local_job = {
+        "entry_id": f"personal:{interaction_id or local_id}",
+        "model": props.model,
+        "task": payload["api_task"],
+        "status": "succeeded",
+        "duration_seconds": req["duration"],
+        "resolution": props.resolution,
+        "aspect_ratio": props.aspect_ratio,
+        "user_prompt": payload["user_prompt"],
+        "source_video_path": payload["video_path"] or "",
+        "style_reference_name": payload["style_reference_name"],
+    }
+    record_video_job(context.scene, local_job, source="DIRECTOR", filepath=output_path)
+    load_video_path_to_sequencer(output_path, local_id, "Omni Personal", context.scene.name)
+    props.last_job_id = 0
+    props.loaded_job_id = 0
+    props.output_url = ""
+    props.status = "Video ready in Sequencer"
+    operator.report({'INFO'}, props.status)
+    return {'FINISHED'}
+
+
+def _submit_server_director_job(operator, context, props, req: dict, payload: dict) -> set:
+    props.status = "Queueing video job..."
+    response = beta_api.create_video_job(
+        prompt=payload["prompt"],
+        model=props.model,
+        task=payload["api_task"],
+        duration_seconds=req["duration"],
+        resolution=props.resolution,
+        aspect_ratio=props.aspect_ratio,
+        input_image_path=payload["first_path"],
+        last_frame_image_path=payload["last_path"],
+        reference_image_paths=payload["reference_paths"],
+        video_path=payload["video_path"],
+        request_id=uuid.uuid4().hex,
+        match_source_duration=payload["match_source_duration"],
+    )
+    job = response.get("job", response)
+    job["user_prompt"] = payload["user_prompt"]
+    job["source_video_path"] = payload["video_path"] or ""
+    job["style_reference_name"] = payload["style_reference_name"]
+    props.last_job_id = int(job.get("id") or 0)
+    props.loaded_job_id = 0
+    props.output_url = job.get("output_url") or ""
+    props.status = f"Queued ({job.get('credit_cost', req['cost'])} credits)"
+    record_video_job(context.scene, job, source="DIRECTOR")
+    schedule_video_director_poll(context.scene.name, props.last_job_id)
+    operator.report({'INFO'}, props.status)
+    return {'FINISHED'}
+
+
 class NanodeOTSubmitDirectorJob(Operator):
     bl_idname = "nanode.video_director_submit"
     bl_label = "Generate Video"
@@ -918,169 +1114,26 @@ class NanodeOTSubmitDirectorJob(Operator):
         if not props:
             self.report({'ERROR'}, "Video Director is unavailable")
             return {'CANCELLED'}
-        token = _get_configured_token(context)
-        is_nanode = auth_utils.is_nanode_token(token)
-        is_personal = auth_utils.is_google_api_key(token)
-        if not is_nanode and not is_personal:
-            props.status = "Nanode Login or Personal Google API Key required"
-            self.report({'ERROR'}, props.status)
+        req = _validate_director_job_request(self, context, props)
+        if req is None:
             return {'CANCELLED'}
-        if is_personal and not is_omni_model(props.model):
-            props.status = "Personal Google API mode supports Gemini Omni in Video Director"
-            self.report({'ERROR'}, props.status)
-            return {'CANCELLED'}
-
-        user_prompt = props.prompt.strip()
-        prompt = user_prompt
-        if len(prompt) < 3:
-            props.status = "Enter a video prompt"
-            self.report({'ERROR'}, props.status)
-            return {'CANCELLED'}
-
-        validation_error = _model_validation_error(props)
-        if validation_error:
-            props.status = validation_error
-            self.report({'ERROR'}, validation_error)
-            return {'CANCELLED'}
-
-        duration = _effective_duration(props)
-        match_source_duration = bool(
-            is_omni_model(props.model)
-            and props.task == 'edit'
-            and props.match_source_duration
-        )
-        cost = get_video_cost(props.model, props.task, props.resolution, duration)
-        if cost is None:
-            props.status = "Selected model does not support this resolution"
-            self.report({'ERROR'}, props.status)
-            return {'CANCELLED'}
-
-        if is_nanode:
-            try:
-                account = beta_api.validate_nanode_token()
-                if "balance" in account and hasattr(context.scene, "gemini_render"):
-                    context.scene.gemini_render.beta_balance = int(account.get("balance") or 0)
-            except beta_api.BetaAPIError as exc:
-                props.status = (
-                    LOGIN_EXPIRED_MSG
-                    if beta_api.is_invalid_token_error(exc)
-                    else f"Nanode server check failed: {exc.message}"
-                )
-                self.report({'ERROR'}, props.status)
-                return {'CANCELLED'}
 
         temp_dir = tempfile.mkdtemp(prefix="nanode_video_director_")
         try:
-            first_path = None
-            last_path = None
-            reference_paths = []
-            video_path = None
-            api_task = props.task
-
-            if props.task in {'image_to_video', 'first_last'}:
-                first_path = _export_image(props.input_image, temp_dir, "first.png")
-            if props.task == 'first_last':
-                last_path = _export_image(props.last_frame_image, temp_dir, "last.png")
-                api_task = 'image_to_video'
-            if props.task == 'reference_to_video':
-                for index, image in enumerate(
-                    (props.reference_image, props.reference_image_2, props.reference_image_3), start=1
-                ):
-                    if image:
-                        reference_paths.append(_export_image(image, temp_dir, f"reference_{index}.png"))
-            if is_omni_model(props.model) and props.task in {'image_to_video', 'reference_to_video'}:
-                prompt = _build_omni_media_prompt(prompt, props.task, len(reference_paths))
-            if is_omni_model(props.model) and props.task == 'edit':
-                video_path = bpy.path.abspath(props.source_video_path)
-                if props.use_style_reference and props.style_reference_image:
-                    reference_paths.append(
-                        _export_image(props.style_reference_image, temp_dir, "style_reference.png")
-                    )
-                prompt = _build_video_edit_prompt(prompt, bool(reference_paths))
-
-            if is_personal:
-                props.status = "Generating with Personal Google API..."
-                video_bytes, interaction_id = gemini_api.generate_omni_video_direct(
-                    api_key=token,
-                    prompt=prompt,
-                    task=api_task,
-                    aspect_ratio=props.aspect_ratio,
-                    duration_seconds=duration,
-                    input_image_path=first_path,
-                    reference_image_paths=reference_paths,
-                    video_path=video_path,
-                    match_source_duration=match_source_duration,
-                    model=props.model,
-                )
-                output_path = _save_direct_video(video_bytes)
-                local_id = int(time.time())
-                local_job = {
-                    "entry_id": f"personal:{interaction_id or local_id}",
-                    "model": props.model,
-                    "task": api_task,
-                    "status": "succeeded",
-                    "duration_seconds": duration,
-                    "resolution": props.resolution,
-                    "aspect_ratio": props.aspect_ratio,
-                    "user_prompt": user_prompt,
-                    "source_video_path": video_path or "",
-                    "style_reference_name": (
-                        props.style_reference_image.name
-                        if props.use_style_reference and props.style_reference_image
-                        else ""
-                    ),
-                }
-                record_video_job(context.scene, local_job, source="DIRECTOR", filepath=output_path)
-                load_video_path_to_sequencer(output_path, local_id, "Omni Personal", context.scene.name)
-                props.last_job_id = 0
-                props.loaded_job_id = 0
-                props.output_url = ""
-                props.status = "Video ready in Sequencer"
-                self.report({'INFO'}, props.status)
-                return {'FINISHED'}
-
-            props.status = "Queueing video job..."
-            response = beta_api.create_video_job(
-                prompt=prompt,
-                model=props.model,
-                task=api_task,
-                duration_seconds=duration,
-                resolution=props.resolution,
-                aspect_ratio=props.aspect_ratio,
-                input_image_path=first_path,
-                last_frame_image_path=last_path,
-                reference_image_paths=reference_paths,
-                video_path=video_path,
-                request_id=uuid.uuid4().hex,
-                match_source_duration=match_source_duration,
-            )
-            job = response.get("job", response)
-            job["user_prompt"] = user_prompt
-            job["source_video_path"] = video_path or ""
-            job["style_reference_name"] = (
-                props.style_reference_image.name
-                if props.use_style_reference and props.style_reference_image
-                else ""
-            )
-            props.last_job_id = int(job.get("id") or 0)
-            props.loaded_job_id = 0
-            props.output_url = job.get("output_url") or ""
-            props.status = f"Queued ({job.get('credit_cost', cost)} credits)"
-            record_video_job(context.scene, job, source="DIRECTOR")
-            schedule_video_director_poll(context.scene.name, props.last_job_id)
-            self.report({'INFO'}, props.status)
-            return {'FINISHED'}
+            payload = _prepare_director_media_payload(props, temp_dir, req["user_prompt"])
+            if req["is_personal"]:
+                return _submit_personal_director_job(self, context, props, req, payload)
+            return _submit_server_director_job(self, context, props, req, payload)
         except beta_api.BetaAPIError as exc:
-            props.status = (
+            msg = (
                 LOGIN_EXPIRED_MSG
                 if beta_api.is_invalid_token_error(exc)
                 else f"Video job failed: {exc.message}"
             )
-            self.report({'ERROR'}, props.status)
+            _report_director_error(self, props, msg)
             return {'CANCELLED'}
         except Exception as exc:
-            props.status = f"Video job failed: {exc}"
-            self.report({'ERROR'}, props.status)
+            _report_director_error(self, props, f"Video job failed: {exc}")
             return {'CANCELLED'}
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1286,22 +1339,33 @@ def _all_sequence_strips(sequence_editor) -> list:
     return list(collection)
 
 
+def _is_channel_occupied(strips: list, channel: int, frame_start: int, frame_end: int) -> bool:
+    for strip in strips:
+        if strip.channel == channel and strip.frame_final_start < frame_end and strip.frame_final_end > frame_start:
+            return True
+    return False
+
+
+def _is_channel_range_free(
+    strips: list,
+    start_channel: int,
+    required_channels: int,
+    frame_start: int,
+    frame_end: int,
+) -> bool:
+    for candidate_channel in range(start_channel, start_channel + required_channels):
+        if _is_channel_occupied(strips, candidate_channel, frame_start, frame_end):
+            return False
+    return True
+
+
 def _next_sequence_channel(scene, frame_start: int, frame_end: int, required_channels: int = 1) -> int:
     sequence_editor = scene.sequence_editor
     if not sequence_editor:
         return 1
+    strips = _all_sequence_strips(sequence_editor)
     for channel in range(1, 65 - max(1, required_channels)):
-        occupied = False
-        for candidate_channel in range(channel, channel + required_channels):
-            for strip in _all_sequence_strips(sequence_editor):
-                if strip.channel != candidate_channel:
-                    continue
-                if strip.frame_final_start < frame_end and strip.frame_final_end > frame_start:
-                    occupied = True
-                    break
-            if occupied:
-                break
-        if not occupied:
+        if _is_channel_range_free(strips, channel, required_channels, frame_start, frame_end):
             return channel
     return 63
 
@@ -1446,6 +1510,25 @@ def _focus_sequence_preview(window, area, scene, strip_name: str = "") -> None:
     )
 
 
+def _find_window_area_by_pointer(window_pointer: int, area_pointer: int):
+    for candidate_window in bpy.context.window_manager.windows:
+        if candidate_window.as_pointer() != window_pointer:
+            continue
+        for candidate_area in candidate_window.screen.areas:
+            if candidate_area.as_pointer() == area_pointer:
+                return candidate_window, candidate_area
+    return None, None
+
+
+def _refocus_preview_area_by_pointer(window_pointer: int, area_pointer: int, scene_name: str, strip_name: str):
+    delayed_scene = bpy.data.scenes.get(scene_name)
+    if delayed_scene:
+        window, area = _find_window_area_by_pointer(window_pointer, area_pointer)
+        if window and area:
+            _focus_sequence_preview(window, area, delayed_scene, strip_name)
+    return None
+
+
 def _configure_preview_area(window, area, scene, strip_name: str = "") -> None:
     screen = window.screen
     screen[_PREVIEW_SCREEN_KEY] = True
@@ -1459,27 +1542,10 @@ def _configure_preview_area(window, area, scene, strip_name: str = "") -> None:
     _focus_sequence_preview(window, area, scene, strip_name)
 
     if not bpy.app.background:
-        window_pointer = window.as_pointer()
-        area_pointer = area.as_pointer()
-        scene_name = scene.name
-
-        def _delayed_focus():
-            delayed_scene = bpy.data.scenes.get(scene_name)
-            for candidate_window in bpy.context.window_manager.windows:
-                if candidate_window.as_pointer() != window_pointer:
-                    continue
-                for candidate_area in candidate_window.screen.areas:
-                    if candidate_area.as_pointer() == area_pointer and delayed_scene:
-                        _focus_sequence_preview(
-                            candidate_window,
-                            candidate_area,
-                            delayed_scene,
-                            strip_name,
-                        )
-                        return None
-            return None
-
-        bpy.app.timers.register(_delayed_focus, first_interval=0.25)
+        bpy.app.timers.register(
+            partial(_refocus_preview_area_by_pointer, window.as_pointer(), area.as_pointer(), scene.name, strip_name),
+            first_interval=0.25,
+        )
     area.tag_redraw()
     print("[NANODE VIDEO] Render Preview switched to Sequencer & Preview")
 
@@ -1542,6 +1608,40 @@ def _video_editing_workspace():
     )
 
 
+def _resolve_video_editor_timeline_area(window):
+    sequence_areas = [area for area in window.screen.areas if area.type == 'SEQUENCE_EDITOR']
+    if sequence_areas:
+        timeline_area = next(
+            (area for area in sequence_areas if getattr(area.spaces.active, "view_type", "") == 'SEQUENCER'),
+            min(sequence_areas, key=lambda area: area.height),
+        )
+        if len(sequence_areas) == 1:
+            timeline_area.spaces.active.view_type = 'SEQUENCER_PREVIEW'
+        return timeline_area
+
+    candidates = [area for area in window.screen.areas if area.type in {'VIEW_3D', 'IMAGE_EDITOR', 'NODE_EDITOR'}]
+    if not candidates:
+        excluded = {'PROPERTIES', 'OUTLINER', 'TOPBAR', 'STATUSBAR'}
+        candidates = [area for area in window.screen.areas if area.type not in excluded]
+    if not candidates:
+        raise RuntimeError("No suitable area is available for the Video Sequencer")
+    timeline_area = max(candidates, key=lambda area: area.width * area.height)
+    timeline_area.type = 'SEQUENCE_EDITOR'
+    timeline_area.spaces.active.view_type = 'SEQUENCER_PREVIEW'
+    return timeline_area
+
+
+def _fit_sequencer_timeline_view(window, timeline_area, scene) -> None:
+    window_region = next((region for region in timeline_area.regions if region.type == 'WINDOW'), None)
+    if not window_region:
+        return
+    try:
+        with bpy.context.temp_override(window=window, area=timeline_area, region=window_region, scene=scene):
+            bpy.ops.sequencer.view_all()
+    except Exception:
+        pass
+
+
 def _focus_video_editor(window, scene, strip_name: str = "") -> None:
     workspace = _video_editing_workspace()
     if workspace and window.workspace != workspace:
@@ -1551,53 +1651,11 @@ def _focus_video_editor(window, scene, strip_name: str = "") -> None:
         window.view_layer = scene.view_layers[0]
     target = _activate_sequence_strip(scene, strip_name)
 
-    sequence_areas = [area for area in window.screen.areas if area.type == 'SEQUENCE_EDITOR']
-    if sequence_areas:
-        timeline_area = next(
-            (
-                area
-                for area in sequence_areas
-                if getattr(area.spaces.active, "view_type", "") == 'SEQUENCER'
-            ),
-            min(sequence_areas, key=lambda area: area.height),
-        )
-        if len(sequence_areas) == 1:
-            timeline_area.spaces.active.view_type = 'SEQUENCER_PREVIEW'
-    else:
-        candidates = [
-            area
-            for area in window.screen.areas
-            if area.type in {'VIEW_3D', 'IMAGE_EDITOR', 'NODE_EDITOR'}
-        ]
-        if not candidates:
-            candidates = [
-                area
-                for area in window.screen.areas
-                if area.type not in {'PROPERTIES', 'OUTLINER', 'TOPBAR', 'STATUSBAR'}
-            ]
-        if not candidates:
-            raise RuntimeError("No suitable area is available for the Video Sequencer")
-        timeline_area = max(candidates, key=lambda area: area.width * area.height)
-        timeline_area.type = 'SEQUENCE_EDITOR'
-        timeline_area.spaces.active.view_type = 'SEQUENCER_PREVIEW'
-
+    timeline_area = _resolve_video_editor_timeline_area(window)
     space = timeline_area.spaces.active
     if hasattr(space, "show_region_ui"):
         space.show_region_ui = True
-    for region in timeline_area.regions:
-        if region.type != 'WINDOW':
-            continue
-        try:
-            with bpy.context.temp_override(
-                window=window,
-                area=timeline_area,
-                region=region,
-                scene=scene,
-            ):
-                bpy.ops.sequencer.view_all()
-        except Exception:
-            pass
-        break
+    _fit_sequencer_timeline_view(window, timeline_area, scene)
     timeline_area.tag_redraw()
     print(
         f"[NANODE VIDEO] Video Editor focused: scene={scene.name}, "
@@ -1611,22 +1669,61 @@ def _schedule_video_editor(scene_name: str, strip_name: str = "") -> None:
 
     def _open_editor():
         scene = bpy.data.scenes.get(scene_name)
-        if not scene:
-            return None
-        windows = list(getattr(bpy.context.window_manager, "windows", []) or [])
+        windows = list(getattr(bpy.context.window_manager, "windows", []) or []) if scene else []
         window = next(
             (candidate for candidate in windows if candidate.as_pointer() == window_pointer),
             windows[0] if windows else None,
         )
-        if not window:
-            return None
-        try:
-            _focus_video_editor(window, scene, strip_name)
-        except Exception as exc:
-            print(f"[NANODE VIDEO] Could not focus Video Editor: {exc}")
+        if scene and window:
+            try:
+                _focus_video_editor(window, scene, strip_name)
+            except Exception as exc:
+                print(f"[NANODE VIDEO] Could not focus Video Editor: {exc}")
         return None
 
     bpy.app.timers.register(_open_editor, first_interval=0.05)
+
+
+def _create_sound_strip_compat(strips, sound_name: str, video_path: str, channel: int, frame_start: int):
+    try:
+        return strips.new_sound(name=sound_name, filepath=video_path, channel=channel, frame_start=frame_start)
+    except TypeError:
+        return strips.new_sound(sound_name, video_path, channel, frame_start)
+
+
+def _create_movie_strip_compat(strips, strip_name: str, video_path: str, channel: int, frame_start: int):
+    try:
+        return strips.new_movie(name=strip_name, filepath=video_path, channel=channel, frame_start=frame_start)
+    except TypeError:
+        return strips.new_movie(strip_name, video_path, channel, frame_start)
+
+
+def _try_attach_sound_strip(strips, sound_name: str, video_path: str, sound_channel: int, frame_start: int) -> int:
+    try:
+        sound_strip = _create_sound_strip_compat(strips, sound_name, video_path, sound_channel, frame_start)
+        sound_strip.frame_start = frame_start
+        sound_strip.volume = 1.0
+        return sound_channel + 1
+    except Exception as exc:
+        print(f"[NANODE VIDEO] Audio track could not be loaded: {exc}")
+        return sound_channel
+
+
+def _cache_loaded_video_source(scene, video_path: str) -> None:
+    props = getattr(scene, "nanode_video_director", None)
+    if not props:
+        return
+    props.last_video_path = video_path
+    try:
+        _assign_source_video(props, video_path)
+    except Exception as exc:
+        print(f"[NANODE VIDEO] Source duration could not be cached: {exc}")
+
+
+def _redraw_all_window_areas() -> None:
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            area.tag_redraw()
 
 
 def load_video_path_to_sequencer(
@@ -1656,48 +1753,15 @@ def load_video_path_to_sequencer(
     frame_start = max(1, int(scene.frame_current or scene.frame_start or 1))
     frame_end_probe = frame_start + max(1, int(scene.render.fps or 24) * 10)
     sound_channel = _next_sequence_channel(scene, frame_start, frame_end_probe, required_channels=2)
-    movie_channel = sound_channel + 1
+    movie_channel = _try_attach_sound_strip(strips, sound_name, video_path, sound_channel, frame_start)
 
-    try:
-        try:
-            sound_strip = strips.new_sound(
-                name=sound_name,
-                filepath=video_path,
-                channel=sound_channel,
-                frame_start=frame_start,
-            )
-        except TypeError:
-            sound_strip = strips.new_sound(sound_name, video_path, sound_channel, frame_start)
-        sound_strip.frame_start = frame_start
-        sound_strip.volume = 1.0
-    except Exception as exc:
-        print(f"[NANODE VIDEO] Audio track could not be loaded: {exc}")
-        movie_channel = sound_channel
-
-    try:
-        movie_strip = strips.new_movie(
-            name=strip_name,
-            filepath=video_path,
-            channel=movie_channel,
-            frame_start=frame_start,
-        )
-    except TypeError:
-        movie_strip = strips.new_movie(strip_name, video_path, movie_channel, frame_start)
-
+    movie_strip = _create_movie_strip_compat(strips, strip_name, video_path, movie_channel, frame_start)
     movie_strip.frame_start = frame_start
     _activate_sequence_strip(scene, movie_strip.name)
     scene.frame_end = max(scene.frame_end, movie_strip.frame_final_end - 1)
     scene.frame_set(frame_start)
-    props = getattr(scene, "nanode_video_director", None)
-    if props:
-        props.last_video_path = video_path
-        try:
-            _assign_source_video(props, video_path)
-        except Exception as exc:
-            print(f"[NANODE VIDEO] Source duration could not be cached: {exc}")
-    for window in bpy.context.window_manager.windows:
-        for area in window.screen.areas:
-            area.tag_redraw()
+    _cache_loaded_video_source(scene, video_path)
+    _redraw_all_window_areas()
     if open_editor:
         _schedule_video_editor(scene.name, movie_strip.name)
     else:
@@ -1748,42 +1812,50 @@ def _apply_job_response(scene_name: str, job_id: int, response: dict) -> str:
     return status
 
 
+def _handle_video_poll_error(state: dict, scene, exc: Exception):
+    state["retries"] += 1
+    props = getattr(scene, "nanode_video_director", None)
+    if props:
+        props.status = f"Status check failed ({state['retries']}/3): {exc}"
+    if state["retries"] < 3:
+        return 10.0
+    _polling_job_ids.discard(state["job_id"])
+    return None
+
+
+def _poll_video_director_step(state: dict):
+    job_id = state["job_id"]
+    if state["generation"] != _runtime_generation:
+        _polling_job_ids.discard(job_id)
+        return None
+    scene = bpy.data.scenes.get(state["scene_name"])
+    if not scene:
+        _polling_job_ids.discard(job_id)
+        return None
+    try:
+        response = beta_api.get_video_job(job_id)
+        status = _apply_job_response(state["scene_name"], job_id, response)
+        state["retries"] = 0
+        if status in {"succeeded", "failed", "missing"}:
+            _polling_job_ids.discard(job_id)
+            return None
+        return 10.0
+    except Exception as exc:
+        return _handle_video_poll_error(state, scene, exc)
+
+
 def schedule_video_director_poll(scene_name: str, job_id: int) -> None:
     job_id = int(job_id or 0)
     if job_id <= 0 or job_id in _polling_job_ids:
         return
-    generation = _runtime_generation
     _polling_job_ids.add(job_id)
-    retries = 0
-
-    def _poll():
-        nonlocal retries
-        if generation != _runtime_generation:
-            _polling_job_ids.discard(job_id)
-            return None
-        scene = bpy.data.scenes.get(scene_name)
-        if not scene:
-            _polling_job_ids.discard(job_id)
-            return None
-        try:
-            response = beta_api.get_video_job(job_id)
-            status = _apply_job_response(scene_name, job_id, response)
-            retries = 0
-            if status in {"succeeded", "failed", "missing"}:
-                _polling_job_ids.discard(job_id)
-                return None
-            return 10.0
-        except Exception as exc:
-            retries += 1
-            props = getattr(scene, "nanode_video_director", None)
-            if props:
-                props.status = f"Status check failed ({retries}/3): {exc}"
-            if retries < 3:
-                return 10.0
-            _polling_job_ids.discard(job_id)
-            return None
-
-    bpy.app.timers.register(_poll, first_interval=5.0)
+    state = {
+        "scene_name": scene_name,
+        "job_id": job_id,
+        "generation": _runtime_generation,
+        "retries": 0,
+    }
+    bpy.app.timers.register(partial(_poll_video_director_step, state), first_interval=5.0)
 
 
 def reset_runtime_state() -> None:
@@ -1826,6 +1898,80 @@ def _video_model_label(model: str) -> str:
     return labels.get(model, model or "Video")
 
 
+def _history_status_icon(status: str) -> str:
+    if status == 'succeeded':
+        return 'CHECKMARK'
+    if status == 'failed':
+        return 'ERROR'
+    return 'TIME'
+
+
+def _draw_video_history_header(layout, context, props, show_header: bool) -> bool:
+    if show_header:
+        header = layout.row(align=True)
+        icon = 'DISCLOSURE_TRI_DOWN' if props.show_video_history else 'DISCLOSURE_TRI_RIGHT'
+        header.prop(props, "show_video_history", text="Video History", icon=icon, emboss=False)
+        refresh = header.row(align=True)
+        refresh.enabled = bool(_get_nanode_token(context))
+        refresh.operator(OP_VIDEO_HISTORY_REFRESH, text="", icon='FILE_REFRESH')
+        return bool(props.show_video_history)
+    if _get_nanode_token(context):
+        refresh = layout.row(align=True)
+        refresh.alignment = 'RIGHT'
+        refresh.operator(OP_VIDEO_HISTORY_REFRESH, text="Refresh", icon='FILE_REFRESH')
+    return True
+
+
+def _format_video_history_details(item) -> str:
+    parts = [
+        item.task.replace('_', ' ').title() if item.task else "",
+        item.resolution,
+        f"{item.duration_seconds}s" if item.duration_seconds else "",
+        item.aspect_ratio,
+    ]
+    return " / ".join(value for value in parts if value)
+
+
+def _format_video_history_meta(item) -> str:
+    meta = []
+    if item.credit_cost:
+        meta.append(f"{item.credit_cost} credits")
+    if item.created_at:
+        meta.append(item.created_at.replace('T', ' ')[:19])
+    return " | ".join(meta)
+
+
+def _draw_video_history_item(layout, item, index: int, allow_omni_reuse: bool) -> None:
+    box = layout.box()
+    row = box.row(align=True)
+    row.label(text=_video_model_label(item.model), icon=_history_status_icon(item.status))
+    if item.job_id:
+        row.label(text=f"#{item.job_id}")
+
+    has_local_file = bool(item.filepath and os.path.isfile(bpy.path.abspath(item.filepath)))
+    play = row.row(align=True)
+    play.enabled = has_local_file or bool(item.status == 'succeeded' and item.output_url)
+    play.operator("nanode.video_history_play", text="", icon='PLAY').history_index = index
+    row.operator("nanode.video_history_remove", text="", icon='X').history_index = index
+
+    details = _format_video_history_details(item)
+    if details:
+        box.label(text=details, icon='SEQUENCE')
+    meta_text = _format_video_history_meta(item)
+    if meta_text:
+        box.label(text=meta_text)
+    if item.error:
+        error_row = box.row()
+        error_row.alert = True
+        error_row.label(text=item.error[:120], icon='ERROR')
+    if allow_omni_reuse and item.source == 'OMNI_ENGINE':
+        reuse = box.row()
+        source_path = bpy.path.abspath(item.source_video_path) if item.source_video_path else ""
+        reuse.enabled = bool(source_path and os.path.isfile(source_path))
+        operator = reuse.operator("nanode.video_history_reuse_omni", text="Reuse Source & Prompt", icon='RECOVER_LAST')
+        operator.history_index = index
+
+
 def draw_video_history(
     layout,
     context,
@@ -1834,22 +1980,8 @@ def draw_video_history(
     allow_omni_reuse: bool = False,
 ) -> None:
     props = _video_props(context)
-    if not props:
+    if not props or not _draw_video_history_header(layout, context, props, show_header):
         return
-
-    if show_header:
-        header = layout.row(align=True)
-        icon = 'DISCLOSURE_TRI_DOWN' if props.show_video_history else 'DISCLOSURE_TRI_RIGHT'
-        header.prop(props, "show_video_history", text="Video History", icon=icon, emboss=False)
-        refresh = header.row(align=True)
-        refresh.enabled = bool(_get_nanode_token(context))
-        refresh.operator(OP_VIDEO_HISTORY_REFRESH, text="", icon='FILE_REFRESH')
-        if not props.show_video_history:
-            return
-    elif _get_nanode_token(context):
-        refresh = layout.row(align=True)
-        refresh.alignment = 'RIGHT'
-        refresh.operator(OP_VIDEO_HISTORY_REFRESH, text="Refresh", icon='FILE_REFRESH')
 
     visible = [
         index
@@ -1861,61 +1993,77 @@ def draw_video_history(
         return
 
     for index in reversed(visible):
-        item = props.video_history[index]
-        box = layout.box()
-        if item.status == 'succeeded':
-            status_icon = 'CHECKMARK'
-        elif item.status == 'failed':
-            status_icon = 'ERROR'
-        else:
-            status_icon = 'TIME'
-        row = box.row(align=True)
-        row.label(text=_video_model_label(item.model), icon=status_icon)
-        if item.job_id:
-            row.label(text=f"#{item.job_id}")
-        play = row.row(align=True)
-        play.enabled = bool(
-            (item.filepath and os.path.isfile(bpy.path.abspath(item.filepath)))
-            or (item.status == 'succeeded' and item.output_url)
-        )
-        operator = play.operator("nanode.video_history_play", text="", icon='PLAY')
-        operator.history_index = index
-        operator = row.operator("nanode.video_history_remove", text="", icon='X')
-        operator.history_index = index
+        _draw_video_history_item(layout, props.video_history[index], index, allow_omni_reuse)
 
-        details = " / ".join(
-            value
-            for value in (
-                item.task.replace('_', ' ').title() if item.task else "",
-                item.resolution,
-                f"{item.duration_seconds}s" if item.duration_seconds else "",
-                item.aspect_ratio,
-            )
-            if value
-        )
-        if details:
-            box.label(text=details, icon='SEQUENCE')
-        meta = []
-        if item.credit_cost:
-            meta.append(f"{item.credit_cost} credits")
-        if item.created_at:
-            meta.append(item.created_at.replace('T', ' ')[:19])
-        if meta:
-            box.label(text=" | ".join(meta))
-        if item.error:
-            error_row = box.row()
-            error_row.alert = True
-            error_row.label(text=item.error[:120], icon='ERROR')
-        if allow_omni_reuse and item.source == 'OMNI_ENGINE':
-            reuse = box.row()
-            source_path = bpy.path.abspath(item.source_video_path) if item.source_video_path else ""
-            reuse.enabled = bool(source_path and os.path.isfile(source_path))
-            operator = reuse.operator(
-                "nanode.video_history_reuse_omni",
-                text="Reuse Source & Prompt",
-                icon='RECOVER_LAST',
-            )
-            operator.history_index = index
+
+def _draw_director_continuation_box(layout, context, props) -> None:
+    continuation = layout.box()
+    continuation.label(text="Continue Timeline Video", icon='SEQUENCE')
+    continue_row = continuation.row(align=True)
+    continue_row.enabled = _visible_sequence_strip_at_frame(context.scene, int(context.scene.frame_current)) is not None
+    continue_row.operator(
+        "nanode.video_continue_from_playhead",
+        text=f"Use Playhead Frame {context.scene.frame_current}",
+        icon='KEYFRAME_HLT',
+    )
+    if props.continuation_source_frame and props.input_image:
+        continuation.label(text=f"First Frame: {props.input_image.name}", icon='IMAGE_DATA')
+
+
+def _draw_director_task_inputs(layout, props) -> None:
+    if props.task in {'image_to_video', 'first_last'}:
+        _draw_image_slot(layout, props, "input_image", "First Frame", "FIRST")
+    if props.task == 'first_last':
+        _draw_image_slot(layout, props, "last_frame_image", "Last Frame", "LAST")
+    if props.task == 'reference_to_video':
+        _draw_image_slot(layout, props, "reference_image", "Reference 1", "REFERENCE_1")
+        _draw_image_slot(layout, props, "reference_image_2", "Reference 2", "REFERENCE_2")
+        _draw_image_slot(layout, props, "reference_image_3", "Reference 3", "REFERENCE_3")
+    if is_omni_model(props.model) and props.task == 'edit':
+        box = layout.box()
+        box.prop(props, "source_video_path", text="Source Video")
+        row = box.row(align=True)
+        row.operator(OP_VIDEO_LOAD_SOURCE, text="Choose Video", icon='FILE_MOVIE')
+        use_last = row.row(align=True)
+        use_last.enabled = bool(props.last_video_path and os.path.isfile(bpy.path.abspath(props.last_video_path)))
+        use_last.operator(OP_VIDEO_USE_LAST_RESULT, text="Use Last", icon='RECOVER_LAST')
+
+
+def _draw_director_account_section(layout, context, props, token: str, is_nanode: bool) -> None:
+    if not token:
+        row = layout.row()
+        row.alert = True
+        row.operator("banana.google_login", text="Login with Google", icon='URL')
+        return
+    if is_nanode:
+        account = layout.row(align=True)
+        scene_props = getattr(context.scene, "gemini_render", None)
+        if scene_props and scene_props.beta_balance >= 0:
+            account.label(text=f"Credits: {scene_props.beta_balance}")
+        else:
+            account.label(text="Nanode Account", icon='LINKED')
+        account.operator("banana.refresh_balance", text="", icon='FILE_REFRESH')
+        account.operator("banana.open_store", text="Buy Credits", icon='PLUS')
+        return
+    if is_omni_model(props.model):
+        layout.label(text="Personal Google API / no Nanode credits", icon='PREFERENCES')
+    else:
+        row = layout.row()
+        row.alert = True
+        row.label(text="Personal API mode supports Gemini Omni here", icon='ERROR')
+
+
+def _draw_director_pricing_row(layout, props) -> int | None:
+    duration = _effective_duration(props)
+    cost = get_video_cost(props.model, props.task, props.resolution, duration)
+    price_row = layout.row()
+    if cost is None:
+        price_row.alert = True
+        price_row.label(text="Unsupported model / resolution", icon='ERROR')
+    else:
+        forced = " (8s required)" if duration == 8 and int(props.duration) != 8 else ""
+        price_row.label(text=f"Estimated: {cost} credits{forced}", icon='SEQUENCE')
+    return cost
 
 
 def _draw_video_director(layout, context) -> None:
@@ -1938,37 +2086,8 @@ def _draw_video_director(layout, context) -> None:
     )
     duration_row.prop(props, "duration")
 
-    continuation = layout.box()
-    continuation.label(text="Continue Timeline Video", icon='SEQUENCE')
-    continue_row = continuation.row(align=True)
-    continue_row.enabled = _visible_sequence_strip_at_frame(context.scene, int(context.scene.frame_current)) is not None
-    continue_row.operator(
-        "nanode.video_continue_from_playhead",
-        text=f"Use Playhead Frame {context.scene.frame_current}",
-        icon='KEYFRAME_HLT',
-    )
-    if props.continuation_source_frame and props.input_image:
-        continuation.label(
-            text=f"First Frame: {props.input_image.name}",
-            icon='IMAGE_DATA',
-        )
-
-    if props.task in {'image_to_video', 'first_last'}:
-        _draw_image_slot(layout, props, "input_image", "First Frame", "FIRST")
-    if props.task == 'first_last':
-        _draw_image_slot(layout, props, "last_frame_image", "Last Frame", "LAST")
-    if props.task == 'reference_to_video':
-        _draw_image_slot(layout, props, "reference_image", "Reference 1", "REFERENCE_1")
-        _draw_image_slot(layout, props, "reference_image_2", "Reference 2", "REFERENCE_2")
-        _draw_image_slot(layout, props, "reference_image_3", "Reference 3", "REFERENCE_3")
-    if is_omni_model(props.model) and props.task == 'edit':
-        box = layout.box()
-        box.prop(props, "source_video_path", text="Source Video")
-        row = box.row(align=True)
-        row.operator(OP_VIDEO_LOAD_SOURCE, text="Choose Video", icon='FILE_MOVIE')
-        use_last = row.row(align=True)
-        use_last.enabled = bool(props.last_video_path and os.path.isfile(bpy.path.abspath(props.last_video_path)))
-        use_last.operator(OP_VIDEO_USE_LAST_RESULT, text="Use Last", icon='RECOVER_LAST')
+    _draw_director_continuation_box(layout, context, props)
+    _draw_director_task_inputs(layout, props)
 
     validation_error = _model_validation_error(props)
     if validation_error:
@@ -1976,38 +2095,12 @@ def _draw_video_director(layout, context) -> None:
         row.alert = True
         row.label(text=validation_error, icon='ERROR')
 
-    duration = _effective_duration(props)
-    cost = get_video_cost(props.model, props.task, props.resolution, duration)
-    price_row = layout.row()
-    if cost is None:
-        price_row.alert = True
-        price_row.label(text="Unsupported model / resolution", icon='ERROR')
-    else:
-        forced = " (8s required)" if duration == 8 and int(props.duration) != 8 else ""
-        price_row.label(text=f"Estimated: {cost} credits{forced}", icon='SEQUENCE')
+    cost = _draw_director_pricing_row(layout, props)
 
     token = _get_configured_token(context)
     is_nanode = auth_utils.is_nanode_token(token)
     is_personal = auth_utils.is_google_api_key(token)
-    if not token:
-        row = layout.row()
-        row.alert = True
-        row.operator("banana.google_login", text="Login with Google", icon='URL')
-    elif is_nanode:
-        account = layout.row(align=True)
-        scene_props = getattr(context.scene, "gemini_render", None)
-        if scene_props and scene_props.beta_balance >= 0:
-            account.label(text=f"Credits: {scene_props.beta_balance}")
-        else:
-            account.label(text="Nanode Account", icon='LINKED')
-        account.operator("banana.refresh_balance", text="", icon='FILE_REFRESH')
-        account.operator("banana.open_store", text="Buy Credits", icon='PLUS')
-    elif is_omni_model(props.model):
-        layout.label(text="Personal Google API / no Nanode credits", icon='PREFERENCES')
-    else:
-        row = layout.row()
-        row.alert = True
-        row.label(text="Personal API mode supports Gemini Omni here", icon='ERROR')
+    _draw_director_account_section(layout, context, props, token, is_nanode)
 
     action = layout.row()
     action.scale_y = 1.3
@@ -2025,50 +2118,30 @@ def _draw_video_director(layout, context) -> None:
     draw_video_history(layout, context)
 
 
-def _draw_video_editor(layout, context) -> None:
-    props = _video_props(context)
-    if not props:
-        layout.label(text="AI Video Editor is unavailable", icon='ERROR')
-        return
-
-    layout.use_property_split = True
-    layout.use_property_decorate = False
-
+def _compute_video_editor_state(props) -> tuple[str, int, float]:
     source_exists = os.path.isfile(bpy.path.abspath(props.source_video_path))
     validation_error = ""
     if not source_exists:
         validation_error = "Select a source video or Movie Strip"
     elif props.use_style_reference and not props.style_reference_image:
         validation_error = "Select a style reference image or disable Style Reference"
+
     duration = 10
     detected_duration = 0.0
     if source_exists:
         detected_duration = _detected_source_duration(props, allow_probe=False)
-        if props.edit_duration == 'AUTO':
-            if detected_duration > 0.0:
-                duration = _nearest_omni_duration(detected_duration)
-        else:
+        if props.edit_duration != 'AUTO':
             duration = int(props.edit_duration)
+        elif detected_duration > 0.0:
+            duration = _nearest_omni_duration(detected_duration)
+
     duration_error = _edit_duration_validation_error(props, allow_probe=False)
     if duration_error:
         validation_error = duration_error
-    selected_model = props.model if is_omni_model(props.model) else DEFAULT_VIDEO_MODEL
-    cost = get_video_cost(selected_model, 'edit', '720p', duration)
-    token = _get_configured_token(context)
-    is_nanode = auth_utils.is_nanode_token(token)
-    is_personal = auth_utils.is_google_api_key(token)
+    return validation_error, duration, detected_duration
 
-    layout.prop(props, "model")
-    if is_personal:
-        layout.label(text="Personal Google API / 720p", icon='PREFERENCES')
-    else:
-        layout.label(text=f"Cost: {cost} credits per edit")
-    if props.edit_duration == 'AUTO' and detected_duration > 0.0:
-        layout.label(
-            text=f"Auto duration: {duration}s (source {detected_duration:.2f}s)",
-            icon='TIME',
-        )
 
+def _draw_video_editor_account(layout, context, token: str, is_nanode: bool) -> None:
     if not token:
         row = layout.row()
         row.alert = True
@@ -2081,6 +2154,52 @@ def _draw_video_editor(layout, context) -> None:
         account.operator("banana.refresh_balance", text="", icon='FILE_REFRESH')
         account.operator("banana.open_store", text="Buy Credits", icon='PLUS')
 
+
+def _draw_video_editor_status(layout, props) -> None:
+    if not (props.status and props.status != "Ready"):
+        return
+    layout.separator()
+    status_box = layout.box()
+    status_value = props.status.lower()
+    if "failed" in status_value:
+        status_icon = 'ERROR'
+    elif "ready" in status_value:
+        status_icon = 'CHECKMARK'
+    else:
+        status_icon = 'TIME'
+    status = status_box.row(align=True)
+    label = f"Job #{props.last_job_id}: {props.status}" if props.last_job_id else props.status
+    status.label(text=label, icon=status_icon)
+    if props.last_job_id:
+        status.operator(OP_VIDEO_DIRECTOR_REFRESH, text="", icon='FILE_REFRESH')
+
+
+def _draw_video_editor(layout, context) -> None:
+    props = _video_props(context)
+    if not props:
+        layout.label(text="AI Video Editor is unavailable", icon='ERROR')
+        return
+
+    layout.use_property_split = True
+    layout.use_property_decorate = False
+
+    validation_error, duration, detected_duration = _compute_video_editor_state(props)
+    selected_model = props.model if is_omni_model(props.model) else DEFAULT_VIDEO_MODEL
+    cost = get_video_cost(selected_model, 'edit', '720p', duration)
+    token = _get_configured_token(context)
+    is_nanode = auth_utils.is_nanode_token(token)
+    is_personal = auth_utils.is_google_api_key(token)
+
+    layout.prop(props, "model")
+    if is_personal:
+        layout.label(text="Personal Google API / 720p", icon='PREFERENCES')
+    else:
+        layout.label(text=f"Cost: {cost} credits per edit")
+    if props.edit_duration == 'AUTO' and detected_duration > 0.0:
+        layout.label(text=f"Auto duration: {duration}s (source {detected_duration:.2f}s)", icon='TIME')
+
+    _draw_video_editor_account(layout, context, token, is_nanode)
+
     if validation_error:
         warning = layout.row()
         warning.alert = True
@@ -2091,24 +2210,10 @@ def _draw_video_editor(layout, context) -> None:
     action.enabled = bool((is_nanode or is_personal) and props.prompt.strip() and not validation_error)
     action.operator("nanode.video_editor_submit", text="Edit Video", icon='RENDER_ANIMATION')
 
-    if props.status and props.status != "Ready":
-        layout.separator()
-        status_box = layout.box()
-        status_value = props.status.lower()
-        if "failed" in status_value:
-            status_icon = 'ERROR'
-        elif "ready" in status_value:
-            status_icon = 'CHECKMARK'
-        else:
-            status_icon = 'TIME'
-        status = status_box.row(align=True)
-        label = f"Job #{props.last_job_id}: {props.status}" if props.last_job_id else props.status
-        status.label(text=label, icon=status_icon)
-        if props.last_job_id:
-            status.operator(OP_VIDEO_DIRECTOR_REFRESH, text="", icon='FILE_REFRESH')
+    _draw_video_editor_status(layout, props)
 
 
-class NANODE_PT_VideoDirector3D(Panel):
+class NanodePTVideoDirector3D(Panel):
     bl_label = "AI Video Director"
     bl_idname = "NANODE_PT_video_director_3d"
     bl_space_type = 'VIEW_3D'
@@ -2119,7 +2224,7 @@ class NANODE_PT_VideoDirector3D(Panel):
         _draw_video_director(self.layout, context)
 
 
-class NANODE_PT_VideoDirectorSequencer(Panel):
+class NanodePTVideoDirectorSequencer(Panel):
     bl_label = "AI Video Generation"
     bl_idname = "NANODE_PT_video_director_sequencer"
     bl_space_type = 'SEQUENCE_EDITOR'
@@ -2132,7 +2237,7 @@ class NANODE_PT_VideoDirectorSequencer(Panel):
         _draw_video_director(self.layout, context)
 
 
-class NANODE_PT_VideoEditorSequencer(Panel):
+class NanodePTVideoEditorSequencer(Panel):
     bl_label = "AI Video Editor"
     bl_idname = "NANODE_PT_video_editor_sequencer"
     bl_space_type = 'SEQUENCE_EDITOR'
@@ -2144,7 +2249,7 @@ class NANODE_PT_VideoEditorSequencer(Panel):
         _draw_video_editor(self.layout, context)
 
 
-class NANODE_PT_VideoEditorPrompt(Panel):
+class NanodePTVideoEditorPrompt(Panel):
     bl_label = "Prompt"
     bl_idname = "NANODE_PT_video_editor_prompt"
     bl_space_type = 'SEQUENCE_EDITOR'
@@ -2159,7 +2264,7 @@ class NANODE_PT_VideoEditorPrompt(Panel):
             self.layout.prop(props, "prompt", text="")
 
 
-class NANODE_PT_VideoEditorInput(Panel):
+class NanodePTVideoEditorInput(Panel):
     bl_label = "Video Input"
     bl_idname = "NANODE_PT_video_editor_input"
     bl_space_type = 'SEQUENCE_EDITOR'
@@ -2196,7 +2301,7 @@ class NANODE_PT_VideoEditorInput(Panel):
         notice.label(text="Output supports 16:9 and 9:16 only", icon='INFO')
 
 
-class NANODE_PT_VideoEditorStyle(Panel):
+class NanodePTVideoEditorStyle(Panel):
     bl_label = "Style Reference"
     bl_idname = "NANODE_PT_video_editor_style"
     bl_space_type = 'SEQUENCE_EDITOR'
@@ -2230,7 +2335,7 @@ class NANODE_PT_VideoEditorStyle(Panel):
             operator.target = 'STYLE'
 
 
-class NANODE_PT_VideoEditorHistory(Panel):
+class NanodePTVideoEditorHistory(Panel):
     bl_label = "Video History"
     bl_idname = "NANODE_PT_video_editor_history"
     bl_space_type = 'SEQUENCE_EDITOR'
@@ -2249,7 +2354,7 @@ class NANODE_PT_VideoEditorHistory(Panel):
         )
 
 
-class NANODE_PT_VideoFramesImageEditor(Panel):
+class NanodePTVideoFramesImageEditor(Panel):
     bl_label = "Video Frames"
     bl_idname = "NANODE_PT_video_frames_image_editor"
     bl_space_type = 'IMAGE_EDITOR'
@@ -2298,14 +2403,14 @@ classes = (
     NanodeOTRemoveVideoHistory,
     NanodeOTReuseOmniHistory,
     NanodeOTClearOmniReuseSource,
-    NANODE_PT_VideoDirector3D,
-    NANODE_PT_VideoDirectorSequencer,
-    NANODE_PT_VideoEditorSequencer,
-    NANODE_PT_VideoEditorPrompt,
-    NANODE_PT_VideoEditorInput,
-    NANODE_PT_VideoEditorStyle,
-    NANODE_PT_VideoEditorHistory,
-    NANODE_PT_VideoFramesImageEditor,
+    NanodePTVideoDirector3D,
+    NanodePTVideoDirectorSequencer,
+    NanodePTVideoEditorSequencer,
+    NanodePTVideoEditorPrompt,
+    NanodePTVideoEditorInput,
+    NanodePTVideoEditorStyle,
+    NanodePTVideoEditorHistory,
+    NanodePTVideoFramesImageEditor,
 )
 
 

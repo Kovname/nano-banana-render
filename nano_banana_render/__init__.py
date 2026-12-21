@@ -265,39 +265,33 @@ class NanoBananaPreferences(AddonPreferences):
         options={'HIDDEN'},
     )
 
-    # Account info display — show email on logged-in state
-    def draw(self, context):
-        layout = self.layout
-        token = self.beta_token.strip()
-        is_nanode = auth_utils.is_nanode_token(token)
-        is_personal_google = auth_utils.is_google_api_key(token)
-        email = credentials.get_user_email()
-        name = credentials.get_user_name()
-
+    def _draw_account_box(self, layout, is_nanode, email, name):
         account_box = layout.box()
         account_box.label(text="Nanode Login", icon='USER')
-        if is_nanode:
-            if email:
-                account_box.label(text=email, icon='LINKED')
-                if name:
-                    row = account_box.row()
-                    row.scale_y = 0.7
-                    row.label(text=f"     {name}")
-            else:
-                account_box.label(text="Nanode Account", icon='LINKED')
-
-            row = account_box.row(align=True)
-            row.operator("banana.refresh_balance", text="Refresh Balance", icon='FILE_REFRESH')
-            row.operator("banana.google_login", text="Reconnect Google", icon='URL')
-            row.operator("banana.logout", text="Log Out", icon='PANEL_CLOSE')
-            row = account_box.row()
-            row.scale_y = 1.2
-            row.operator("banana.open_store", text="Buy More Credits", icon='PLUS')
-        else:
+        if not is_nanode:
             col = account_box.column(align=True)
             col.scale_y = 1.4
             col.operator("banana.google_login", text="Login with Google", icon='URL')
+            return
 
+        if email:
+            account_box.label(text=email, icon='LINKED')
+            if name:
+                row = account_box.row()
+                row.scale_y = 0.7
+                row.label(text=f"     {name}")
+        else:
+            account_box.label(text="Nanode Account", icon='LINKED')
+
+        row = account_box.row(align=True)
+        row.operator("banana.refresh_balance", text="Refresh Balance", icon='FILE_REFRESH')
+        row.operator("banana.google_login", text="Reconnect Google", icon='URL')
+        row.operator("banana.logout", text="Log Out", icon='PANEL_CLOSE')
+        row = account_box.row()
+        row.scale_y = 1.2
+        row.operator("banana.open_store", text="Buy More Credits", icon='PLUS')
+
+    def _draw_api_key_box(self, layout, is_nanode, is_personal_google):
         advanced_box = layout.box()
         advanced_box.label(text="Personal API Key", icon='PREFERENCES')
         if is_personal_google:
@@ -311,24 +305,28 @@ class NanoBananaPreferences(AddonPreferences):
             advanced_box.label(text="Optional: use your own Google key without Nanode credits.", icon='INFO')
             advanced_box.prop(self, "beta_token", text="Google API Key")
 
+    def _draw_interface_box(self, layout):
         ui_box = layout.box()
         ui_box.label(text="Interface & Performance:", icon='SHADERFX')
         ui_box.prop(self, "enable_render_animation")
-        if self.enable_render_animation:
-            toggle_icon = 'TRIA_DOWN' if self.show_effect_tuning else 'TRIA_RIGHT'
-            ui_box.prop(self, "show_effect_tuning", icon=toggle_icon, emboss=False)
-            if self.show_effect_tuning:
-                tune = ui_box.box()
-                tune.prop(self, "effect_debug_view", text="Debug View")
-                col = tune.column(align=True)
-                col.prop(self, "effect_depth_blur_radius", slider=True)
-                col.prop(self, "effect_normal_strength", slider=True)
-                col.prop(self, "effect_depth_warp", slider=True)
-                col.prop(self, "effect_foreground_bias", slider=True)
-                col.prop(self, "effect_dot_scale", slider=True)
-                col.prop(self, "effect_dispersion", slider=True)
-                col.prop(self, "effect_opacity", slider=True)
+        if not self.enable_render_animation:
+            return
+        toggle_icon = 'TRIA_DOWN' if self.show_effect_tuning else 'TRIA_RIGHT'
+        ui_box.prop(self, "show_effect_tuning", icon=toggle_icon, emboss=False)
+        if not self.show_effect_tuning:
+            return
+        tune = ui_box.box()
+        tune.prop(self, "effect_debug_view", text="Debug View")
+        col = tune.column(align=True)
+        col.prop(self, "effect_depth_blur_radius", slider=True)
+        col.prop(self, "effect_normal_strength", slider=True)
+        col.prop(self, "effect_depth_warp", slider=True)
+        col.prop(self, "effect_foreground_bias", slider=True)
+        col.prop(self, "effect_dot_scale", slider=True)
+        col.prop(self, "effect_dispersion", slider=True)
+        col.prop(self, "effect_opacity", slider=True)
 
+    def _draw_privacy_box(self, layout, is_nanode):
         privacy_box = layout.box()
         privacy_box.label(text="Cloud Data & Privacy (Opt-In):", icon='LOCKED')
         col = privacy_box.column(align=True)
@@ -339,6 +337,20 @@ class NanoBananaPreferences(AddonPreferences):
         privacy_box.prop(self, "eu_format")
         if is_nanode:
             privacy_box.operator("banana.open_consent", text="Review Terms & Privacy Consent", icon='URL')
+
+    # Account info display — show email on logged-in state
+    def draw(self, context):
+        layout = self.layout
+        token = self.beta_token.strip()
+        is_nanode = auth_utils.is_nanode_token(token)
+        is_personal_google = auth_utils.is_google_api_key(token)
+        email = credentials.get_user_email()
+        name = credentials.get_user_name()
+
+        self._draw_account_box(layout, is_nanode, email, name)
+        self._draw_api_key_box(layout, is_nanode, is_personal_google)
+        self._draw_interface_box(layout)
+        self._draw_privacy_box(layout, is_nanode)
 
 
 # Registration - Core classes first

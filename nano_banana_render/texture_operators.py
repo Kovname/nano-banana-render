@@ -198,6 +198,287 @@ def _wait_for(box, label: str, timeout: int = 300):
         raise RuntimeError(f"{label} timed out (>{timeout}s)")
 
 
+def _run_on_main_thread_sync(fn, label: str, timeout: int = 300):
+    """Execute *fn* on Blender's main thread and wait for its result."""
+    box = [None]
+
+    def _runner():
+        try:
+            box[0] = fn()
+        except Exception as exc:
+            box[0] = exc
+
+    execute_in_main_thread(_runner)
+    _wait_for(box, label, timeout=timeout)
+    return box[0]
+
+
+def _update_balance_async(scene, new_balance: int, gen_id: int, reset_rated: bool = False):
+    """Update balance & generation metadata on Blender's main thread."""
+    if new_balance < 0:
+        return
+
+    def _upd():
+        p = scene.gemini_render
+        p.beta_balance = new_balance
+        p.last_generation_id = gen_id or 0
+        if reset_rated:
+            p.last_generation_rated = False
+
+    execute_in_main_thread(_upd)
+
+
+def _render_draft_views_main(scene, cameras, tmp_dir: str, resolution: int, render_mode: str):
+    """Render mist or flat color views for draft generation on the main thread."""
+    snap = pipe._store_render_settings(scene)
+    try:
+        if render_mode == 'MIST':
+            pipe.setup_mist_render(scene, resolution)
+            return pipe.render_all_views(scene, cameras, tmp_dir, "mist")
+        pipe.setup_flat_render(scene, resolution)
+        return pipe.render_all_views(scene, cameras, tmp_dir, "color")
+    finally:
+        pipe._restore_render_settings(scene, snap)
+
+
+def _build_draft_prompt(
+    prompt: str,
+    cameras: list,
+    grid_cols: int,
+    grid_rows: int,
+    render_mode: str,
+    reference_path: str,
+) -> str:
+    names = ", ".join(cam['name'] for cam in cameras)
+    ref_instruction = ""
+    if reference_path:
+        ref_instruction = (
+            "6. A STYLE REFERENCE image is attached separately. "
+            "Use it ONLY as art direction — extract the colour "
+            "palette, material finish, and artistic feel from it. "
+            "Do NOT copy any shapes, objects, or content from the "
+            "reference — it is purely for visual style guidance.\n"
+        )
+    input_type = "depth map (mist/Z-pass)" if render_mode == 'MIST' else "flat untextured base"
+    return (
+        f"You are a 3D texture artist. I am giving you a {input_type} "
+        f"sprite sheet of a 3D model rendered across {grid_cols} columns "
+        f"by {grid_rows} rows.\n\n"
+        f"VIEWS (left-to-right, top-to-bottom): {names}.\n"
+        f"IMPORTANT: All tiles show the EXACT SAME 3D object "
+        f"photographed from different angles. The object does NOT "
+        f"move or change between views — only the camera rotates. "
+        f"Every surface detail (eyes, buttons, markings, patterns) "
+        f"must be consistent across ALL views.\n\n"
+        f"YOUR TASK: Paint realistic surface textures onto every "
+        f"tile of this sprite sheet, replacing grayscale depth "
+        f"with full-colour material based on this description:\n"
+        f"\"{prompt}\"\n\n"
+        f"CRITICAL RULES — FOLLOW EXACTLY:\n"
+        f"1. TRACE THE DEPTH MAP PRECISELY. Every contour, edge, "
+        f"and surface detail in the depth map defines the exact "
+        f"shape. Paint textures WITHIN these contours. Do NOT "
+        f"extend, shrink, shift, or modify any shape.\n"
+        f"2. Do NOT reinterpret the 3D form. No turning heads, "
+        f"no moving eyes, no repositioning limbs, no adding "
+        f"features. The depth map IS the ground truth geometry.\n"
+        f"3. Output the EXACT same {grid_cols}×{grid_rows} grid — "
+        f"same tile count, same positions, same silhouettes.\n"
+        f"4. CROSS-VIEW CONSISTENCY: A marking visible in the "
+        f"Front view must appear at the correct position in the "
+        f"Right, Back, and Left views. Think in 3D.\n"
+        f"5. FLAT UNIFORM LIGHTING: Use perfectly even, ambient "
+        f"lighting with NO directional shadows, NO specular "
+        f"highlights, NO light variation between views. Every "
+        f"view must have identical brightness and lighting.\n"
+        f"6. Keep background areas pure black.\n"
+        f"7. Output at the same resolution as the input image.\n"
+        f"{ref_instruction}"
+    )
+
+
+def _project_draft_result_main(
+    scene, obj_name: str, result_path: str, collage_path: str, num: int, resolution: int
+):
+    """Split AI collage, mask with depth, and project onto target mesh (main thread)."""
+    try:
+        mist_tile = min(resolution, 1024)
+        tiles = pipe.split_collage(result_path, num, mist_tile)
+        depth_tiles = pipe.split_collage(collage_path, num, mist_tile)
+        pipe.mask_with_depth(tiles, depth_tiles)
+
+        obj = bpy.data.objects.get(obj_name)
+        if not obj:
+            raise RuntimeError(f"Object '{obj_name}' gone")
+
+        cams = _collect_cameras()
+        pipe.project_textures(obj, cams, tiles)
+
+        scene.gemini_render.tex_has_draft = True
+        scene.gemini_render.tex_is_processing = False
+        scene.gemini_render.tex_status = "Draft applied ✓"
+    except Exception as e:
+        scene.gemini_render.tex_is_processing = False
+        scene.gemini_render.tex_status = f"Error: {e}"
+
+
+def _render_enhance_views_main(scene, cameras, tmp_dir: str, resolution: int, render_mode: str):
+    """Render mist and flat colour views for enhancement on the main thread."""
+    snap = pipe._store_render_settings(scene)
+    try:
+        results = {}
+        if render_mode == 'MIST':
+            pipe.setup_mist_render(scene, resolution)
+            for cam_info in cameras:
+                d_path = os.path.join(tmp_dir, f"enh_depth_{cam_info['name']}.png")
+                pipe.render_single_view_mist(scene, cam_info['camera'], d_path)
+                results.setdefault(cam_info['name'], {})['depth'] = d_path
+
+        pipe.setup_flat_render(scene, resolution)
+        for cam_info in cameras:
+            c_path = os.path.join(tmp_dir, f"enh_color_{cam_info['name']}.png")
+            pipe.render_single_view(scene, cam_info['camera'], c_path)
+            results.setdefault(cam_info['name'], {})['color'] = c_path
+
+        return results
+    finally:
+        pipe._restore_render_settings(scene, snap)
+
+
+def _upload_enhance_inputs(paths: dict, render_mode: str, reference_path: str):
+    """Upload base color, optional depth, and optional reference images."""
+    import google.generativeai as genai
+
+    upload_paths = [paths['color']]
+    if render_mode == 'MIST' and 'depth' in paths:
+        upload_paths.append(paths['depth'])
+    if reference_path and os.path.exists(reference_path):
+        upload_paths.append(reference_path)
+
+    for path in upload_paths:
+        uploaded = genai.upload_file(path)
+        pipe.track_upload(uploaded)
+
+
+def _build_enhance_prompt(cam_name: str, prompt: str, render_mode: str, reference_path: str) -> str:
+    ref_instruction = ""
+    if reference_path:
+        ref_instruction = (
+            "- A STYLE REFERENCE image is attached. Use it ONLY "
+            "for colour palette and artistic feel — do NOT copy "
+            "any shapes or objects from it\n"
+        )
+
+    if render_mode == 'MIST':
+        return (
+            f"You are a 3D texture artist enhancing a "
+            f"{cam_name} orthographic view of a 3D model.\n\n"
+            f"IMAGE 1: Current basic texture (low quality).\n"
+            f"IMAGE 2: Depth map (white = near, black = far).\n\n"
+            f"TASK: Repaint this view with high-quality, detailed "
+            f"surface textures matching this description:\n"
+            f"\"{prompt}\"\n\n"
+            f"STRICT RULES:\n"
+            f"- The depth map is an ABSOLUTE MASK. Your output MUST "
+            f"match the silhouette PIXEL-PERFECTLY. Do NOT move, "
+            f"rotate, or change ANY part of the shape.\n"
+            f"- Do NOT add creative changes — no turning heads, "
+            f"no moving eyes/limbs, no changing the pose. The 3D "
+            f"geometry is FIXED and IMMUTABLE.\n"
+            f"- FLAT UNIFORM LIGHTING: Use perfectly even ambient "
+            f"lighting. NO directional shadows, NO specular "
+            f"highlights. Pure flat albedo texture only.\n"
+            f"- Add realistic material detail: scratches, wear, "
+            f"color variation, surface imperfections.\n"
+            f"- Use the depth map ONLY to understand 3D form — "
+            f"do NOT include depth overlay in your output.\n"
+            f"- Keep background pure black.\n"
+            f"- Output same resolution as input.\n"
+            f"{ref_instruction}"
+        )
+
+    return (
+        f"You are a 3D texture artist enhancing a "
+        f"{cam_name} orthographic view of a 3D model.\n\n"
+        f"IMAGE 1: Current texture / base model.\n\n"
+        f"TASK: Repaint this view with high-quality, detailed "
+        f"surface textures matching this description:\n"
+        f"\"{prompt}\"\n\n"
+        f"STRICT RULES:\n"
+        f"- The input image is an ABSOLUTE MASK. Your output MUST "
+        f"match the silhouette PIXEL-PERFECTLY. Do NOT move, "
+        f"rotate, or change ANY part of the shape.\n"
+        f"- Do NOT add creative changes — no turning heads, "
+        f"no moving eyes/limbs, no changing the pose. The 3D "
+        f"geometry is FIXED and IMMUTABLE.\n"
+        f"- FLAT UNIFORM LIGHTING: Use perfectly even ambient "
+        f"lighting. NO directional shadows, NO specular "
+        f"highlights. Pure flat albedo texture only.\n"
+        f"- Add realistic material detail: scratches, wear, "
+        f"color variation, surface imperfections.\n"
+        f"- Keep background pure black.\n"
+        f"- Output same resolution as input.\n"
+        f"{ref_instruction}"
+    )
+
+
+def _enhance_single_view(
+    cam_info,
+    render_results: dict,
+    model_name: str,
+    prompt: str,
+    resolution: int,
+    tmp_dir: str,
+    render_mode: str,
+    reference_path: str,
+):
+    cam_name = cam_info['name']
+    paths = render_results[cam_name]
+    color_path = paths['color']
+
+    _upload_enhance_inputs(paths, render_mode, reference_path)
+    enh_prompt = _build_enhance_prompt(cam_name, prompt, render_mode, reference_path)
+
+    image_data, gen_id, new_balance = _call_api_enhance(
+        prompt=enh_prompt,
+        model_name=model_name,
+        color_path=color_path,
+        depth_path=paths.get('depth'),
+        width=resolution,
+        height=resolution,
+    )
+
+    enh_path = os.path.join(tmp_dir, f"enhanced_{cam_name}.png")
+    with open(enh_path, 'wb') as f:
+        f.write(image_data)
+
+    return cam_name, enh_path, gen_id, new_balance
+
+
+def _finalize_enhance_main(scene, obj_name: str, cam_order: list, render_results: dict, enhanced_paths: list):
+    """Mask enhanced views, re-project, and bake final albedo texture (main thread)."""
+    try:
+        obj = bpy.data.objects.get(obj_name)
+        if not obj:
+            raise RuntimeError(f"Object '{obj_name}' gone")
+
+        cams = _collect_cameras()
+        depth_order = [render_results[n]['depth'] for n in cam_order]
+        pipe.mask_with_depth(enhanced_paths, depth_order)
+        pipe.project_textures(obj, cams, enhanced_paths)
+
+        bake_res = int(scene.gemini_render.tex_resolution)
+        pipe.bake_final(obj, bake_res)
+
+        scene.gemini_render.tex_is_processing = False
+        scene.gemini_render.tex_status = "Enhancement complete ✓"
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        scene.gemini_render.tex_is_processing = False
+        scene.gemini_render.tex_status = f"Error: {e}"
+
+
 # ──────────────────────────────────────────────────────────────────
 #  Operator: Init Cameras
 # ──────────────────────────────────────────────────────────────────
@@ -383,112 +664,32 @@ class BananaOTTextureDraft(Operator):
 
             # ─── Step 1: Render MIST views (main thread) ───
             _update_status(scene, "Rendering depth (mist) views...")
-            r = [None]
-
-            def _do_mist_render():
-                try:
-                    snap = pipe._store_render_settings(scene)
-                    try:
-                        if render_mode == 'MIST':
-                            pipe.setup_mist_render(
-                                scene, resolution,
-                            )
-                            paths = pipe.render_all_views(
-                                scene, cameras, tmp_dir, "mist"
-                            )
-                        else:
-                            pipe.setup_flat_render(scene, resolution)
-                            paths = pipe.render_all_views(
-                                scene, cameras, tmp_dir, "color"
-                            )
-                        r[0] = paths
-                    finally:
-                        pipe._restore_render_settings(scene, snap)
-                except Exception as e:
-                    r[0] = e
-
-            execute_in_main_thread(_do_mist_render)
-            _wait_for(r, "Mist render")
-            mist_paths = r[0]
+            mist_paths = _run_on_main_thread_sync(
+                lambda: _render_draft_views_main(
+                    scene, cameras, tmp_dir, resolution, render_mode
+                ),
+                "Mist render",
+            )
 
             # ─── Step 2: Assemble collage (main thread) ───
             _update_status(scene, "Building depth collage...")
-            c = [None]
-
-            def _do_collage():
-                try:
-                    # Collage tiles match mist resolution (capped at 1024)
-                    mist_tile = min(resolution, 1024)
-                    c[0] = pipe.create_collage(mist_paths, mist_tile)
-                except Exception as e:
-                    c[0] = e
-
-            execute_in_main_thread(_do_collage)
-            _wait_for(c, "Collage")
-            collage_path = c[0]
+            mist_tile = min(resolution, 1024)
+            collage_path = _run_on_main_thread_sync(
+                lambda: pipe.create_collage(mist_paths, mist_tile),
+                "Collage",
+            )
 
             # ─── Step 3: API call (bg thread OK) ───
             _update_status(scene, "Sending depth collage to AI...")
-
-            model_name = MODEL_MAP.get(
-                ai_model, 'gemini-3.1-flash-image'
-            )
+            model_name = MODEL_MAP.get(ai_model, 'gemini-3.1-flash-image')
             num = len(cameras)
-            names = ", ".join(cam['name'] for cam in cameras)
 
             import math as _m
             grid_cols = _m.ceil(_m.sqrt(num))
             grid_rows = _m.ceil(num / grid_cols)
-
-            ref_instruction = ""
-            if reference_path:
-                ref_instruction = (
-                    "6. A STYLE REFERENCE image is attached separately. "
-                    "Use it ONLY as art direction — extract the colour "
-                    "palette, material finish, and artistic feel from it. "
-                    "Do NOT copy any shapes, objects, or content from the "
-                    "reference — it is purely for visual style guidance.\n"
-                )
-
-            input_type = "depth map (mist/Z-pass)" if render_mode == 'MIST' else "flat untextured base"
-
-            # Build a prompt that tells the AI exactly what it's looking at
-            full_prompt = (
-                f"You are a 3D texture artist. I am giving you a {input_type} "
-                f"sprite sheet of a 3D model rendered across {grid_cols} columns "
-                f"by {grid_rows} rows.\n\n"
-                f"VIEWS (left-to-right, top-to-bottom): {names}.\n"
-                f"IMPORTANT: All tiles show the EXACT SAME 3D object "
-                f"photographed from different angles. The object does NOT "
-                f"move or change between views — only the camera rotates. "
-                f"Every surface detail (eyes, buttons, markings, patterns) "
-                f"must be consistent across ALL views.\n\n"
-                f"YOUR TASK: Paint realistic surface textures onto every "
-                f"tile of this sprite sheet, replacing grayscale depth "
-                f"with full-colour material based on this description:\n"
-                f"\"{prompt}\"\n\n"
-                f"CRITICAL RULES — FOLLOW EXACTLY:\n"
-                f"1. TRACE THE DEPTH MAP PRECISELY. Every contour, edge, "
-                f"and surface detail in the depth map defines the exact "
-                f"shape. Paint textures WITHIN these contours. Do NOT "
-                f"extend, shrink, shift, or modify any shape.\n"
-                f"2. Do NOT reinterpret the 3D form. No turning heads, "
-                f"no moving eyes, no repositioning limbs, no adding "
-                f"features. The depth map IS the ground truth geometry.\n"
-                f"3. Output the EXACT same {grid_cols}×{grid_rows} grid — "
-                f"same tile count, same positions, same silhouettes.\n"
-                f"4. CROSS-VIEW CONSISTENCY: A marking visible in the "
-                f"Front view must appear at the correct position in the "
-                f"Right, Back, and Left views. Think in 3D.\n"
-                f"5. FLAT UNIFORM LIGHTING: Use perfectly even, ambient "
-                f"lighting with NO directional shadows, NO specular "
-                f"highlights, NO light variation between views. Every "
-                f"view must have identical brightness and lighting.\n"
-                f"6. Keep background areas pure black.\n"
-                f"7. Output at the same resolution as the input image.\n"
-                f"{ref_instruction}"
+            full_prompt = _build_draft_prompt(
+                prompt, cameras, grid_cols, grid_rows, render_mode, reference_path
             )
-
             req_w, req_h = _get_gemini_dimensions(grid_cols, grid_rows, resolution)
 
             image_data, gen_id, new_balance = _call_api_depth(
@@ -500,14 +701,7 @@ class BananaOTTextureDraft(Operator):
                 height=req_h,
             )
 
-            # Update balance
-            if new_balance >= 0:
-                def _upd():
-                    p = scene.gemini_render
-                    p.beta_balance = new_balance
-                    p.last_generation_id = gen_id or 0
-                    p.last_generation_rated = False
-                execute_in_main_thread(_upd)
+            _update_balance_async(scene, new_balance, gen_id, reset_rated=True)
 
             # ─── Step 4: Save AI result ───
             result_path = os.path.join(tmp_dir, "ai_result_collage.png")
@@ -516,38 +710,10 @@ class BananaOTTextureDraft(Operator):
 
             # ─── Step 5: Split + project (main thread) ───
             _update_status(scene, "Splitting & projecting textures...")
-            p = [None]
-
-            def _do_project():
-                try:
-                    mist_tile = min(resolution, 1024)
-                    tiles = pipe.split_collage(
-                        result_path, num, mist_tile
-                    )
-
-                    # Split depth collage too and mask textures
-                    depth_tiles = pipe.split_collage(
-                        collage_path, num, mist_tile
-                    )
-                    pipe.mask_with_depth(tiles, depth_tiles)
-
-                    obj = bpy.data.objects.get(obj_name)
-                    if not obj:
-                        raise RuntimeError(f"Object '{obj_name}' gone")
-
-                    cams = _collect_cameras()
-                    pipe.project_textures(obj, cams, tiles)
-
-                    scene.gemini_render.tex_has_draft = True
-                    scene.gemini_render.tex_is_processing = False
-                    scene.gemini_render.tex_status = "Draft applied ✓"
-                    p[0] = True
-                except Exception as e:
-                    p[0] = e
-                    scene.gemini_render.tex_is_processing = False
-                    scene.gemini_render.tex_status = f"Error: {e}"
-
-            execute_in_main_thread(_do_project)
+            execute_in_main_thread(
+                _project_draft_result_main,
+                scene, obj_name, result_path, collage_path, num, resolution,
+            )
 
         except beta_api.BetaAPIError as e:
             _update_status(scene, f"API Error: {e.message}")
@@ -667,171 +833,30 @@ class BananaOTTextureEnhance(Operator):
                      reference_path=None, render_mode='MIST'):
         try:
             tmp_dir = tempfile.mkdtemp(prefix=pipe.TEMP_PREFIX)
-            model_name = MODEL_MAP.get(
-                ai_model, 'gemini-3.1-flash-image'
-            )
+            model_name = MODEL_MAP.get(ai_model, 'gemini-3.1-flash-image')
             total = len(cameras)
 
             # ── Step 1: Render all colour + mist views (main thread) ──
             _update_status(scene, "Rendering colour + depth views...")
-            r = [None]
-
-            def _do_renders():
-                try:
-                    snap = pipe._store_render_settings(scene)
-                    try:
-                        results = {}
-
-                        # Mist renders (viewport approach) - only if MIST mode
-                        if render_mode == 'MIST':
-                            pipe.setup_mist_render(
-                                scene, resolution,
-                            )
-                            for cam_info in cameras:
-                                d_path = os.path.join(
-                                    tmp_dir,
-                                    f"enh_depth_{cam_info['name']}.png"
-                                )
-                                pipe.render_single_view_mist(
-                                    scene, cam_info['camera'], d_path
-                                )
-                                results.setdefault(
-                                    cam_info['name'], {}
-                                )['depth'] = d_path
-
-                        # Colour renders (flat render)
-                        pipe.setup_flat_render(scene, resolution)
-                        for cam_info in cameras:
-                            c_path = os.path.join(
-                                tmp_dir,
-                                f"enh_color_{cam_info['name']}.png"
-                            )
-                            pipe.render_single_view(
-                                scene, cam_info['camera'], c_path
-                            )
-                            results.setdefault(cam_info['name'], {})['color'] = c_path
-
-                        r[0] = results
-                    finally:
-                        pipe._restore_render_settings(scene, snap)
-                except Exception as e:
-                    r[0] = e
-
-            execute_in_main_thread(_do_renders)
-            _wait_for(r, "Renders")
-            render_results = r[0]
+            render_results = _run_on_main_thread_sync(
+                lambda: _render_enhance_views_main(
+                    scene, cameras, tmp_dir, resolution, render_mode
+                ),
+                "Renders",
+            )
 
             # ── Step 2: Parallel API calls ──
             _update_status(scene, f"Enhancing {total} views (parallel)...")
-
             from concurrent.futures import ThreadPoolExecutor, as_completed
 
-            def _enhance_one(cam_info):
-                cam_name = cam_info['name']
-                paths = render_results[cam_name]
-                color_path = paths['color']
-
-                # Upload base color
-                import google.generativeai as genai
-                images = []
-                current_img = genai.upload_file(color_path)
-                images.append(current_img)
-                pipe.track_upload(current_img)
-
-                depth_img = None
-                if render_mode == 'MIST' and 'depth' in paths:
-                    depth_img = genai.upload_file(paths['depth'])
-                    images.append(depth_img)
-                    pipe.track_upload(depth_img)
-
-                if reference_path and os.path.exists(reference_path):
-                    ref_img = genai.upload_file(reference_path)
-                    images.append(ref_img)
-                    pipe.track_upload(ref_img)
-
-                ref_instruction = ""
-                if reference_path:
-                    ref_instruction = (
-                        "- A STYLE REFERENCE image is attached. Use it ONLY "
-                        "for colour palette and artistic feel — do NOT copy "
-                        "any shapes or objects from it\n"
-                    )
-
-                if render_mode == 'MIST':
-                    enh_prompt = (
-                        f"You are a 3D texture artist enhancing a "
-                        f"{cam_name} orthographic view of a 3D model.\n\n"
-                        f"IMAGE 1: Current basic texture (low quality).\n"
-                        f"IMAGE 2: Depth map (white = near, black = far).\n\n"
-                        f"TASK: Repaint this view with high-quality, detailed "
-                        f"surface textures matching this description:\n"
-                        f"\"{prompt}\"\n\n"
-                        f"STRICT RULES:\n"
-                        f"- The depth map is an ABSOLUTE MASK. Your output MUST "
-                        f"match the silhouette PIXEL-PERFECTLY. Do NOT move, "
-                        f"rotate, or change ANY part of the shape.\n"
-                        f"- Do NOT add creative changes — no turning heads, "
-                        f"no moving eyes/limbs, no changing the pose. The 3D "
-                        f"geometry is FIXED and IMMUTABLE.\n"
-                        f"- FLAT UNIFORM LIGHTING: Use perfectly even ambient "
-                        f"lighting. NO directional shadows, NO specular "
-                        f"highlights. Pure flat albedo texture only.\n"
-                        f"- Add realistic material detail: scratches, wear, "
-                        f"color variation, surface imperfections.\n"
-                        f"- Use the depth map ONLY to understand 3D form — "
-                        f"do NOT include depth overlay in your output.\n"
-                        f"- Keep background pure black.\n"
-                        f"- Output same resolution as input.\n"
-                        f"{ref_instruction}"
-                    )
-                else:
-                    enh_prompt = (
-                        f"You are a 3D texture artist enhancing a "
-                        f"{cam_name} orthographic view of a 3D model.\n\n"
-                        f"IMAGE 1: Current texture / base model.\n\n"
-                        f"TASK: Repaint this view with high-quality, detailed "
-                        f"surface textures matching this description:\n"
-                        f"\"{prompt}\"\n\n"
-                        f"STRICT RULES:\n"
-                        f"- The input image is an ABSOLUTE MASK. Your output MUST "
-                        f"match the silhouette PIXEL-PERFECTLY. Do NOT move, "
-                        f"rotate, or change ANY part of the shape.\n"
-                        f"- Do NOT add creative changes — no turning heads, "
-                        f"no moving eyes/limbs, no changing the pose. The 3D "
-                        f"geometry is FIXED and IMMUTABLE.\n"
-                        f"- FLAT UNIFORM LIGHTING: Use perfectly even ambient "
-                        f"lighting. NO directional shadows, NO specular "
-                        f"highlights. Pure flat albedo texture only.\n"
-                        f"- Add realistic material detail: scratches, wear, "
-                        f"color variation, surface imperfections.\n"
-                        f"- Keep background pure black.\n"
-                        f"- Output same resolution as input.\n"
-                        f"{ref_instruction}"
-                    )
-
-                image_data, gen_id, new_balance = _call_api_enhance(
-                    prompt=enh_prompt,
-                    model_name=model_name,
-                    color_path=color_path,
-                    depth_path=paths.get('depth'),
-                    width=resolution,
-                    height=resolution,
-                )
-
-                enh_path = os.path.join(
-                    tmp_dir, f"enhanced_{cam_name}.png"
-                )
-                with open(enh_path, 'wb') as f:
-                    f.write(image_data)
-
-                return cam_name, enh_path, gen_id, new_balance
-
-            enhanced_paths = []
             cam_order = [c['name'] for c in cameras]
-
             with ThreadPoolExecutor(max_workers=min(total, 4)) as pool:
                 futures = {
-                    pool.submit(_enhance_one, cam): cam
+                    pool.submit(
+                        _enhance_single_view,
+                        cam, render_results, model_name, prompt,
+                        resolution, tmp_dir, render_mode, reference_path,
+                    ): cam
                     for cam in cameras
                 }
                 name_to_path = {}
@@ -842,47 +867,16 @@ class BananaOTTextureEnhance(Operator):
                         scene,
                         f"Enhanced {len(name_to_path)}/{total}: {cam_name}"
                     )
-                    if new_balance >= 0:
-                        def _upd(_b=new_balance, _g=gen_id):
-                            p = scene.gemini_render
-                            p.beta_balance = _b
-                            p.last_generation_id = _g or 0
-                        execute_in_main_thread(_upd)
+                    _update_balance_async(scene, new_balance, gen_id)
 
-            # Keep camera order
             enhanced_paths = [name_to_path[n] for n in cam_order]
 
             # ── Step 3: Re-project + bake (main thread) ──
             _update_status(scene, "Projecting enhanced textures & baking...")
-
-            def _do_final():
-                try:
-                    obj = bpy.data.objects.get(obj_name)
-                    if not obj:
-                        raise RuntimeError(f"Object '{obj_name}' gone")
-
-                    cams = _collect_cameras()
-
-                    # Mask enhanced textures with depth maps
-                    depth_order = [
-                        render_results[n]['depth'] for n in cam_order
-                    ]
-                    pipe.mask_with_depth(enhanced_paths, depth_order)
-
-                    pipe.project_textures(obj, cams, enhanced_paths)
-
-                    bake_res = int(scene.gemini_render.tex_resolution)
-                    pipe.bake_final(obj, bake_res)
-
-                    scene.gemini_render.tex_is_processing = False
-                    scene.gemini_render.tex_status = "Enhancement complete ✓"
-                except Exception as e:
-                    import traceback
-                    traceback.print_exc()
-                    scene.gemini_render.tex_is_processing = False
-                    scene.gemini_render.tex_status = f"Error: {e}"
-
-            execute_in_main_thread(_do_final)
+            execute_in_main_thread(
+                _finalize_enhance_main,
+                scene, obj_name, cam_order, render_results, enhanced_paths,
+            )
 
         except beta_api.BetaAPIError as e:
             _update_status(scene, f"API Error: {e.message}")

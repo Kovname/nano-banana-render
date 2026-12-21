@@ -47,26 +47,43 @@ _DIGITS = {
 }
 
 
+def _stamp_scaled_pixel(pixels, base_x, base_y, color, dims, scale):
+    """Fill a scale×scale bitmap font block into the flat pixel buffer."""
+    w, h, ch = dims
+    dx_start = max(0, -base_x)
+    dx_end = min(scale, w - base_x)
+    dy_start = max(0, base_y - h + 1)
+    dy_end = min(scale, base_y + 1)
+    for dy in range(dy_start, dy_end):
+        row_offset = (base_y - dy) * w
+        for dx in range(dx_start, dx_end):
+            idx = (row_offset + base_x + dx) * ch
+            pixels[idx] = color[0]
+            pixels[idx + 1] = color[1]
+            pixels[idx + 2] = color[2]
+            if ch == 4:
+                pixels[idx + 3] = 1.0
+
+
+def _stamp_digit(pixels, cursor_x, y0, rows, color, dims, scale):
+    """Stamp a single 3×5 bitmap glyph into the flat pixel buffer."""
+    y_center = y0 + len(rows) * scale // 2
+    for row_i, row in enumerate(rows):
+        base_y = y_center - row_i * scale
+        for col_i, c in enumerate(row):
+            if c == '#':
+                _stamp_scaled_pixel(
+                    pixels, cursor_x + col_i * scale, base_y, color, dims, scale
+                )
+
+
 def _stamp_number(pixels, x0, y0, number, color, w, h, scale=2, ch=4):
     """Stamp a number into pixel array using bitmap font."""
-    text = str(number)
+    dims = (w, h, ch)
     cursor_x = x0
-    for ch_chr in text:
+    for ch_chr in str(number):
         rows = _DIGITS.get(ch_chr, _DIGITS['0'])
-        for row_i, row in enumerate(rows):
-            for col_i, c in enumerate(row):
-                if c == '#':
-                    for dy in range(scale):
-                        for dx in range(scale):
-                            px = cursor_x + col_i * scale + dx
-                            py = y0 - row_i * scale - dy + len(rows) * scale // 2
-                            if 0 <= px < w and 0 <= py < h:
-                                idx = (py * w + px) * ch
-                                pixels[idx] = color[0]
-                                pixels[idx+1] = color[1]
-                                pixels[idx+2] = color[2]
-                                if ch == 4:
-                                    pixels[idx+3] = 1.0
+        _stamp_digit(pixels, cursor_x, y0, rows, color, dims, scale)
         cursor_x += (len(rows[0]) + 1) * scale
 
 
